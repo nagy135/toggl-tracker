@@ -32,15 +32,17 @@ struct TrackerApp: App {
           NSApplication.shared.activate(ignoringOtherApps: true)
         }
         .sheet(item: $store.editor) { draft in Editor(draft: draft).environmentObject(store) }
+        .sheet(isPresented: $store.review) { ReviewChanges().environmentObject(store) }
         .sheet(isPresented: $store.showAccount) { AccountView().environmentObject(store) }
     }
     .defaultSize(width: 1120, height: 740)
     .commands {
       CommandGroup(replacing: .appSettings) {
-        Button("Settings…") { store.showAccount = true }.keyboardShortcut(",")
+        Button("Settings…") { store.showAccount = true }.keyboardShortcut(",").disabled(
+          store.saving)
       }
       CommandGroup(replacing: .newItem) {
-        Button("New Entry…") { store.editor = Draft(choice: store.currentChoice, day: store.day) }
+        Button("New Entry…") { store.editor = store.draft() }
           .keyboardShortcut("n").disabled(store.choices.isEmpty)
         Button("Refresh Tasks and Entries") { store.refresh(catalogue: true) }.keyboardShortcut("r")
         Button("Today") { store.navigate(Date()) }.keyboardShortcut("t")
@@ -63,13 +65,13 @@ struct MenuContent: View {
   var body: some View {
     if store.demo { Text("Demo mode") }
     if let e = store.active {
-      Text(e.description ?? store.resolve(e).title)
+      Text(e.description.flatMap { $0.isEmpty ? nil : $0 } ?? store.resolve(e).title)
       Button("Stop timer") { store.stop() }
     }
     Button("Open Toggl Tracker") { show() }
     Button("New entry…") {
       show()
-      store.editor = Draft(choice: store.currentChoice, day: store.day)
+      store.editor = store.draft()
     }.disabled(store.choices.isEmpty)
     Divider()
     Button("Quit Toggl Tracker") { NSApp.terminate(nil) }.keyboardShortcut("q")
@@ -191,7 +193,7 @@ struct Sidebar: View {
                       Button("Track now…") {
                         store.editor = Draft(choice: c, day: Date(), timer: true)
                       }.disabled(store.active != nil)
-                      Button("Add entry…") { store.editor = Draft(choice: c, day: store.day) }
+                      Button("Add entry…") { store.editor = store.draft(c) }
                     }
                 }
               }
@@ -224,7 +226,7 @@ struct DayView: View {
   @Environment(\.scenePhase) var phase
   var body: some View {
     HStack(spacing: 0) {
-      Sidebar()
+      Sidebar().disabled(store.saving)
       Divider()
       VStack(spacing: 0) {
         if store.demo { demoBanner }
@@ -236,7 +238,7 @@ struct DayView: View {
             Button("Retry") { store.refresh(catalogue: true) }
           }.padding(12).background(.orange.opacity(0.12))
         }
-        header
+        header.disabled(store.saving)
         TimelineView(.periodic(from: Date(), by: 1)) { context in
           let rows = store.shown
           VStack(spacing: 0) {
@@ -313,6 +315,17 @@ struct DayView: View {
       Text(store.day.formatted(.dateTime.weekday(.wide).month(.wide).day())).font(
         .system(size: 24, weight: .bold))
       Spacer()
+      if store.saving {
+        ProgressView().controlSize(.small)
+      } else if !store.changes.items.isEmpty {
+        Button {
+          store.review = true
+        } label: {
+          Label("\(store.changes.items.count) unsynced", systemImage: "icloud.slash")
+        }.foregroundStyle(.orange).buttonStyle(.plain).help("Review or discard local changes")
+        Button("Sync all") { Task { await store.sync() } }
+          .buttonStyle(.borderedProminent).tint(.indigo).disabled(store.loading)
+      }
       DatePicker(
         "Date", selection: Binding(get: { store.day }, set: store.navigate),
         displayedComponents: .date
@@ -366,7 +379,7 @@ struct DayView: View {
         .buttonStyle(.borderedProminent).tint(.indigo)
       }
       Button {
-        store.editor = Draft(choice: store.currentChoice, day: store.day)
+        store.editor = store.draft()
       } label: {
         Label("Add entry", systemImage: "plus")
       }
@@ -396,7 +409,10 @@ struct EntryRow: View {
             Text(c.label).foregroundStyle(.secondary).font(.callout)
           }.lineLimit(1)
           Spacer()
-          if entry.billable == true {
+          if store.isLocal(entry) {
+            Image(systemName: "icloud.slash").foregroundStyle(.orange).help(
+              "Saved locally · waiting for Sync all")
+          } else if entry.billable == true {
             Image(systemName: "dollarsign.circle").foregroundStyle(.secondary).help("Billable")
           }
           Text("\(Clock.time(entry.begin)) – \(entry.end.map(Clock.time) ?? "Running")")
@@ -421,6 +437,14 @@ struct EntryRow: View {
       ).help(
         entry.running ? "Stop timer" : "Continue in a new timer")
     }.padding(.vertical, 14)
+      .padding(.horizontal, store.isLocal(entry) ? 10 : 0)
+      .overlay {
+        if store.isLocal(entry) {
+          RoundedRectangle(cornerRadius: 9).strokeBorder(
+            .orange, style: StrokeStyle(lineWidth: 1.5, dash: [5, 3])
+          ).allowsHitTesting(false)
+        }
+      }
   }
 }
 
@@ -447,7 +471,16 @@ struct DayStrip: View {
             } label: {
               Rectangle().fill(store.resolve(e).tint)
                 .frame(
-                  width: max(1, Double(e.seconds(on: store.day, now: now)) * scale - 1), height: 22)
+                  width: max(1, Double(e.seconds(on: store.day, now: now)) * scale - 1), height: 22
+                )
+                .overlay {
+                  if store.isLocal(e) {
+                    Rectangle().strokeBorder(
+                      .orange, style: StrokeStyle(lineWidth: 3, dash: [5, 3])
+                    )
+                    .background(.black.opacity(0.24))
+                  }
+                }
             }.buttonStyle(.plain).offset(x: max(0, e.begin.timeIntervalSince(a)) * scale)
               .help(e.description ?? store.resolve(e).title)
           }

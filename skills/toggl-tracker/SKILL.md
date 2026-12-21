@@ -16,7 +16,7 @@ Use the installed app executable. In a shell set `TT="$HOME/Applications/Toggl T
 
 ## Write
 
-Read current records first. Use only explicit user authorization for the exact changes. Preserve existing entries, placeholders, breaks, tags and billing unless instructed otherwise. Never turn planned work into logged time. For a daily review or approval tied to another skill's preview, use that skill's validation and export flow instead of issuing individual writes.
+Read current records first. The CLI shows synced records only. Manual changes awaiting Sync all in the app stay local. CLI writes with `--apply` go directly to the selected data source and never flush those drafts. Use `billable: true` for new entries unless instructed otherwise. Use only explicit user authorization for the exact changes. Preserve existing entries, placeholders, breaks, tags and billing unless instructed otherwise. Never turn planned work into logged time. For a daily review or approval tied to another skill's preview, use that skill's validation and export flow instead of issuing individual writes.
 
 The following example uses demo mode. Use the user's actual dates, measures and IDs when authorized. Never put secrets in arguments or JSON.
 

@@ -64,6 +64,12 @@ enum Command {
       args.removeSubrange(idx...idx + 1)
       return val
     }
+    if !demo, let helper = AccountHelper.executable {
+      let argv = ([helper.path] + arguments).map { strdup($0) } + [nil]
+      defer { argv.forEach { free($0) } }
+      execv(helper.path, argv)
+      throw Problem("Could not launch the account helper.")
+    }
     let account = demo ? nil : try Vault.read()
     if op == "status" {
       try expect(0)

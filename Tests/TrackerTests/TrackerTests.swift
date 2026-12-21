@@ -184,3 +184,86 @@ extension TrackerTests {
     XCTAssertEqual(Choice.ranked([.none(3)], history: store.history), [.none(3)])
   }
 }
+
+extension TrackerTests {
+  func testDraftUsesLatestFinishedTaskAndKeepsStartFixed() throws {
+    let now = try Clock.parse("2026-03-10T12:19:36Z")
+    var last = try input.validated(running: false)
+    last.stop = "2026-03-10T11:19:10Z"
+    var future = last
+    future.stop = "2026-03-10T12:19:46Z"
+    var foreign = last
+    foreign.workspace_id = 4
+    foreign.stop = "2026-03-10T12:19:30Z"
+    var d = Draft(choice: .none(3), day: now, records: [last, future, foreign], now: now)
+    XCTAssertEqual(try d.input().start, last.stop)
+    XCTAssertEqual(try d.input().stop, Clock.stamp(now))
+    XCTAssertTrue(try d.input().billable)
+    XCTAssertEqual(d.duration, "1:00:26")
+    d.setDuration("45")
+    XCTAssertEqual(try d.input().start, last.stop)
+    XCTAssertEqual(try d.input().stop, "2026-03-10T12:04:10Z")
+    d.setDuration("2:03:04")
+    XCTAssertEqual(try d.input().stop, "2026-03-10T13:22:14Z")
+    d.start = Clock.time(try Clock.parse("2026-03-10T11:20:10Z"))
+    d.updateDuration()
+    XCTAssertEqual(d.duration, "2:02:04")
+    d.setDuration("5:60:00")
+    XCTAssertThrowsError(try d.input())
+    XCTAssertTrue(Draft(choice: .none(3), day: now, now: now).start.isEmpty)
+  }
+
+  func testDraftCrossesMidnightAndPreservesHiddenFields() throws {
+    var entry = try input.validated(running: false)
+    let day = try Command.date("2026-03-10")
+    entry.start = Clock.stamp(try Clock.set("23:55:01", on: day))
+    entry.billable = false
+    entry.tags = ["check"]
+    var d = Draft(choice: entry.recordedChoice, day: day, entry: entry)
+    d.setDuration("0:14:11")
+    XCTAssertEqual(d.stop, "00:09:12")
+    XCTAssertEqual(Clock.day(d.endDate), Clock.shift(day, 1))
+    let edited = try d.input()
+    XCTAssertFalse(edited.billable)
+    XCTAssertEqual(edited.tags, entry.tags)
+    XCTAssertEqual(edited.description, entry.description)
+    let again = Draft(
+      choice: entry.recordedChoice, day: day, entry: entry, repeatEntry: true, timer: true)
+    XCTAssertTrue(try again.input().billable)
+  }
+
+  func testPendingChangesSurviveRefreshRestartAndConflicts() throws {
+    var initial = try input.validated(running: false)
+    initial.id = 42
+    var edited = initial
+    edited.description = "Local"
+    var changes = ChangeSet()
+    try changes.stage(edited, replacing: initial)
+    var newer = edited
+    newer.description = "Revised locally"
+    try changes.stage(newer, replacing: edited)
+    XCTAssertEqual(changes.items.count, 1)
+    XCTAssertEqual(changes.items.first?.original, initial)
+    let file = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: file) }
+    try changes.save(to: file)
+    var restored = try ChangeSet.load(from: file)
+    XCTAssertEqual(restored.merged(with: [initial]), [newer])
+    var other = initial
+    other.description = "Updated elsewhere"
+    XCTAssertThrowsError(try restored.items[0].check([other]))
+    XCTAssertNoThrow(try restored.items[0].check([initial]))
+    try restored.stage(newer, replacing: newer, delete: true)
+    XCTAssertTrue(restored.merged(with: [initial]).isEmpty)
+    var added = initial
+    added.id = -1
+    try restored.stage(added, replacing: nil)
+    XCTAssertEqual(restored.merged(with: [initial]), [added])
+    XCTAssertThrowsError(try restored.items[1].check([initial]))
+    restored.items[1].uncertain = true
+    XCTAssertThrowsError(try restored.items[1].check([]))
+    restored.items[1].uncertain = false
+    try restored.stage(added, replacing: added, delete: true)
+    XCTAssertEqual(restored.items.count, 1)
+  }
+}

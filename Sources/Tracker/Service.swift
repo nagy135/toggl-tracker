@@ -75,6 +75,7 @@ enum Change {
 struct Service {
   let demo: Bool
   private let token: String?
+  private var useHelper: Bool { !demo && token == nil && AccountHelper.executable != nil }
   init(demo: Bool, token: String? = nil) {
     self.demo = demo
     self.token = token
@@ -133,10 +134,19 @@ struct Service {
   }
   func workspaces() async throws -> [Workspace] {
     if demo { return Demo.workspaces }
+    if useHelper { return try await AccountHelper.call(["workspaces"]) }
     return try await list("me/workspaces")
   }
   func catalogue(_ spaces: [Workspace]) async throws -> [Choice] {
     if demo { return Demo.choices }
+    if useHelper {
+      let tasks: [Choice] = try await AccountHelper.call(["tasks"])
+      return tasks.map {
+        var c = $0
+        c.last_used = nil
+        return c
+      }
+    }
     let projects: [Project] = try await list("me/projects", ["meta": "true"])
     let jobs: [Job] = try await list("me/tasks", ["meta": "true"])
     return Choice.catalogue(projects: projects, jobs: jobs, workspaces: spaces)
@@ -144,6 +154,11 @@ struct Service {
   func entries(from: Date, until: Date) async throws -> [Entry] {
     guard until > from, until.timeIntervalSince(from) < 93 * 86400 else {
       throw Problem("Choose a positive time range of at most 92 days.")
+    }
+    if useHelper {
+      return try await AccountHelper.call([
+        "entries", "--from", Clock.stamp(from), "--until", Clock.stamp(until),
+      ])
     }
     let items: [Entry]
     if demo {
@@ -165,6 +180,7 @@ struct Service {
   }
   func current() async throws -> Entry? {
     if demo { return try Demo.read().first(where: \.running) }
+    if useHelper { return try await AccountHelper.call(["current"]) }
     let data = try await request("me/time_entries/current", query: ["meta": "true"])
     if data.isEmpty { return nil }
     struct Box: Decodable { let data: Entry? }
@@ -178,6 +194,13 @@ struct Service {
   func save(_ value: LogInput, id: Int? = nil, running: Bool = false) async throws -> Entry {
     let data = try value.payload(running: running, create: id == nil)
     if demo { return try Demo.save(value, id: id, running: running) }
+    if useHelper {
+      guard !running || id == nil else {
+        throw Problem("Stop this timer before syncing its edits.")
+      }
+      let args = id.map { ["update", String($0)] } ?? [running ? "start" : "create"]
+      return try await AccountHelper.call(args + ["--apply"], input: value)
+    }
     let suffix = id.map { "/\($0)" } ?? ""
     let result = try await request(
       "workspaces/\(value.workspace_id)/time_entries" + suffix,
@@ -186,6 +209,9 @@ struct Service {
   }
   func stop(_ workspace: Int, _ id: Int) async throws -> Entry {
     if demo { return try Demo.stop(workspace, id) }
+    if useHelper {
+      return try await AccountHelper.call(["stop", String(workspace), String(id), "--apply"])
+    }
     let result = try await request(
       "workspaces/\(workspace)/time_entries/\(id)/stop", method: "PATCH")
     return try JSONDecoder().decode(Entry.self, from: result)
@@ -193,6 +219,12 @@ struct Service {
   func delete(_ workspace: Int, _ id: Int) async throws {
     if demo {
       try Demo.delete(workspace, id)
+      return
+    }
+    if useHelper {
+      let _: [String: Int] = try await AccountHelper.call([
+        "delete", String(workspace), String(id), "--apply",
+      ])
       return
     }
     _ = try await request("workspaces/\(workspace)/time_entries/\(id)", method: "DELETE")

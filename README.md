@@ -16,6 +16,12 @@ open "$HOME/Applications/Toggl Tracker.app"
 
 The Makefile builds a locally signed app and links its executable at `~/.local/bin/toggl-tracker`. Add that directory to your PATH or use the full path. Override the directory with `make install BIN_DIR=/path/to/bin`. For a stable signing identity, set `SIGN_IDENTITY` to an available code-signing identity.
 
+### Preserve an approved local build
+
+For an ad hoc installation that has already been approved for Keychain access, verify that `toggl-tracker status` reports **Read and write**. Quit the app and use `make install KEEP_ACCOUNT=1` once. The installer embeds the existing signed app unchanged as a private CLI helper. Later installs preserve that copy automatically. No Keychain settings are changed. Only use this option with your own trusted build from this project.
+
+The GUI calls the helper with the same commands as the CLI. This also pins the live CLI and network implementation at the approved version. Changes to credentials, a locked Keychain or replacing the helper may still require approval. To upgrade the helper, move the installed bundle aside, run `make install`, approve the new build and verify account access before opting in again. A helper with read-only access cannot sync. Disabling CLI access disables the helper's live operations too.
+
 ## First launch
 
 Start with the local demo. All entries there are synthetic and persist under `~/Library/Application Support/TogglTracker/`. Try editing the seconds on a row or starting a timer. The menu bar timer icon reopens the window.
@@ -26,10 +32,13 @@ Choose **Connect Toggl Track** and enter a personal token from your [Track profi
 
 - Pick a workspace. The sidebar lists available projects and active tasks from [Toggl's user API](https://engineering.toggl.com/docs/track/api/me/). The Tasks tab includes active tasks found on time entries, even if they are missing from the catalog. Recently tracked tasks appear first. Search by client, project or task.
 - Open History for all entries in the selected workspace that started today or in the previous 29 local calendar days. Search descriptions, clients, projects or tasks. Click a result to jump to the entry on its day. Repeated entries and inactive tasks stay visible here.
-- Start a timer, continue a past entry with the play button or press **⌘N** to add time manually. Type local times including seconds, such as `09:14:08`. Check **Next day** when crossing midnight.
-- Click a row or timeline segment to edit. The editor supports tags, billing and task changes. Completed entries can be deleted after confirmation.
+- Press **⌘N** to add time. Today’s start defaults to the latest completed entry in this workspace, including local changes. End defaults to now. With no previous entry in the loaded history, enter a start manually.
+- Enter start and end as `HH:mm:ss`. Duration accepts minutes (`45`), hours and minutes (`1:30`) or exact seconds (`1:30:07`). Editing duration keeps the start fixed and adjusts the end date when crossing midnight.
+- New manual entries and new timers are billable. Existing descriptions, tags and billing survive edits. Click a row or timeline segment to edit.
+- Saves, timer starts and stops, edits and deletions in the app stay local until **Sync all**. Orange dashed outlines mark pending entries. Click the unsynced count to review or discard changes across days and workspaces. A timer already running in Toggl keeps running there until its stop is synced. When using the helper, stop an existing live timer before syncing edits to it.
+- Pending records are saved as user-readable JSON under `~/Library/Application Support/TogglTracker/`, separately for live and demo modes. Sync checks for changed records and processes one request at a time. If a request may have succeeded, check Toggl before discarding the local copy. Previously accepted requests remain applied.
 - Use the date picker to browse history, **⌘T** for today and **⌘R** to reload tasks and entries. Daily totals clip overnight sessions at midnight.
-- Successful CLI writes notify the open app through macOS distributed notifications. The app reloads the relevant mode from its data source. Notifications contain no entry data or credentials. Remote changes from other clients require a refresh or returning to the app after 90 seconds.
+- CLI writes go directly to Toggl (or to the local demo with `--demo`). CLI reads exclude pending GUI changes. Successful writes notify the open app through macOS distributed notifications. The app reloads the relevant mode from its data source. Notifications contain no entry data or credentials. Remote changes from other clients require a refresh or returning to the app after 90 seconds.
 
 ## Command line
 

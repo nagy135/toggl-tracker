@@ -1,54 +1,5 @@
 import SwiftUI
 
-struct Draft: Identifiable {
-  let id = UUID()
-  var choice: Choice
-  var description = ""
-  var tags = ""
-  var billable: Bool
-  var date: Date
-  var start: String
-  var stop: String
-  var tomorrow = false
-  var original: Entry?
-  var timer = false
-  var isRunningEdit: Bool { original?.running == true }
-
-  init(
-    choice: Choice, day: Date, entry: Entry? = nil, repeatEntry: Bool = false, timer: Bool = false
-  ) {
-    self.choice = choice
-    self.timer = timer
-    billable = entry?.billable ?? choice.billable
-    description = entry?.description ?? ""
-    tags = entry?.tags?.joined(separator: ", ") ?? ""
-    original = repeatEntry ? nil : entry
-    let now = Date()
-    let today = Calendar.current.isDateInToday(day)
-    let end = today ? now : (try? Clock.set("10:00:00", on: day)) ?? day
-    let a = original?.begin ?? max(Clock.day(day), end.addingTimeInterval(-3600))
-    let b = original?.end ?? end
-    date = a
-    start = Clock.time(a)
-    stop = Clock.time(b)
-    tomorrow = !Calendar.current.isDate(a, inSameDayAs: b)
-  }
-  func input() throws -> LogInput {
-    let a = timer ? Date() : try Clock.set(start, on: date)
-    let b =
-      timer || isRunningEdit ? nil : try Clock.set(stop, on: Clock.shift(date, tomorrow ? 1 : 0))
-    let tags = tags.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter {
-      !$0.isEmpty
-    }
-    let result = LogInput(
-      workspace_id: choice.workspace_id, description: description, start: Clock.stamp(a),
-      stop: b.map(Clock.stamp),
-      project_id: choice.project_id, task_id: choice.task_id, billable: billable, tags: tags)
-    _ = try result.validated(running: timer || isRunningEdit)
-    return result
-  }
-}
-
 @MainActor
 final class Store: ObservableObject {
   @Published var connected = UserDefaults.standard.bool(forKey: "connected")
@@ -66,6 +17,10 @@ final class Store: ObservableObject {
   @Published var saving = false
   @Published var selected: String?
   @Published var focusedEntry: Int?
+  @Published var review = false
+  @Published private(set) var changes = ChangeSet()
+  private var remote = [Entry]()
+  private var localError: String?
   @Published var updated: Date?
   private var catalogueChoices = [Choice]()
   private var generation = 0
@@ -95,6 +50,16 @@ final class Store: ObservableObject {
 
   func boot() {
     guard observer == nil else { return }
+    loadMode()
+  }
+  private func loadMode() {
+    remote = []
+    changes = ChangeSet()
+    localError = nil
+    do { changes = try ChangeSet.load(from: ChangeSet.file(demo: demo)) } catch {
+      localError = "Could not read local changes. Saving is disabled to protect them."
+    }
+    rebuild()
     observe()
     refresh(catalogue: true)
   }
@@ -115,6 +80,7 @@ final class Store: ObservableObject {
   }
 
   func switchMode(_ isDemo: Bool) {
+    guard !saving else { return }
     demo = isDemo
     workspace = isDemo ? 1 : UserDefaults.standard.integer(forKey: "workspace")
     focusedEntry = nil
@@ -127,8 +93,7 @@ final class Store: ObservableObject {
     updated = nil
     editor = nil
     day = Clock.day(Date())
-    observe()
-    refresh(catalogue: true)
+    loadMode()
   }
 
   func chooseWorkspace(_ id: Int) {
@@ -143,6 +108,7 @@ final class Store: ObservableObject {
     refresh()
   }
   func refresh(catalogue: Bool = false) {
+    guard !saving else { return }
     generation += 1
     let revision = generation
     let api = service
@@ -178,10 +144,10 @@ final class Store: ObservableObject {
         guard revision == generation else { return }
         entries.removeAll { $0.running || $0.id == timer?.id }
         if let timer { entries.append(timer) }
-        active = timer
         catalogueChoices = options
-        records = entries
-        rankChoices()
+        remote = entries
+        rebuild()
+        issue = localError
         updated = Date()
       } catch {
         if revision == generation { issue = error.localizedDescription }
@@ -191,50 +157,148 @@ final class Store: ObservableObject {
   func resolve(_ e: Entry) -> Choice {
     choices.first { $0.id == e.key } ?? e.recordedChoice
   }
-  func save(_ draft: Draft) async throws {
-    let value = try draft.input()
-    guard !saving else { throw Problem("Please wait for the previous change.") }
-    saving = true
-    defer { saving = false }
-    if let old = draft.original, !records.contains(old) {
+  func draft(_ choice: Choice? = nil) -> Draft {
+    Draft(choice: choice ?? currentChoice, day: day, records: records)
+  }
+
+  func isLocal(_ entry: Entry) -> Bool { changes.items.contains { $0.id == entry.id } }
+
+  private func rebuild() {
+    records = changes.merged(with: remote)
+    active = records.first(where: \.running)
+    rankChoices()
+  }
+
+  private func persist(_ next: ChangeSet) throws {
+    if let localError { throw Problem(localError) }
+    try next.save(to: ChangeSet.file(demo: demo))
+    changes = next
+    rebuild()
+  }
+
+  private func stage(_ entry: Entry, replacing old: Entry?, delete: Bool = false) throws {
+    guard !saving else { throw Problem("Please wait for sync to finish.") }
+    if let old, !records.contains(old) {
       throw Problem("This entry changed. Reopen it before saving.")
     }
-    if draft.timer, try await service.current() != nil {
-      refresh()
-      throw Problem("Stop your running timer first.")
-    }
-    let entry = try await service.save(
-      value, id: draft.original?.id, running: draft.timer || draft.isRunningEdit)
+    var next = changes
+    try next.stage(entry, replacing: old, delete: delete)
+    try persist(next)
     editor = nil
+  }
+
+  func save(_ draft: Draft) throws {
+    if draft.timer && active != nil { throw Problem("Stop your running timer first.") }
+    let input = try draft.input()
+    var entry = try input.validated(running: draft.running)
+    entry.id = draft.original?.id ?? -(Int.random(in: 1...Int.max))
+    entry.user_id = draft.original?.user_id ?? remote.compactMap(\.user_id).first
+    entry.project_name = draft.choice.project
+    entry.task_name = draft.choice.task
+    entry.client_name = draft.choice.client
+    entry.project_color = draft.choice.color
+    entry.at = draft.original?.at
+    entry.task_active = draft.original?.key == entry.key ? draft.original?.task_active : true
+    try stage(entry, replacing: draft.original)
     selected = entry.key
     day = Clock.day(entry.begin)
-    apply(entry)
+    focusedEntry = entry.id
   }
-  func apply(_ entry: Entry) {
-    records.removeAll { $0.id == entry.id }
-    records.append(entry)
-    if entry.running { active = entry } else if active?.id == entry.id { active = nil }
-    rankChoices()
-    refresh()
-  }
+
   func stop() {
-    guard let active, !saving else { return }
-    saving = true
-    Task {
-      defer { saving = false }
-      do { apply(try await service.stop(active.workspace_id, active.id)) } catch {
-        issue = error.localizedDescription
-      }
-    }
+    guard let active else { return }
+    var finished = active
+    finished.duration = max(1, Int(Date().timeIntervalSince(active.begin)))
+    finished.stop = Clock.stamp(active.begin.addingTimeInterval(Double(finished.duration)))
+    do { try stage(finished, replacing: active) } catch { issue = error.localizedDescription }
   }
-  func remove(_ e: Entry) async throws {
-    guard records.contains(e), !saving else { throw Problem("Refresh before deleting this entry.") }
+
+  func remove(_ entry: Entry) throws {
+    try stage(entry, replacing: entry, delete: true)
+  }
+
+  func discard(_ item: LocalChange) {
+    guard !saving else { return }
+    var next = changes
+    next.items.removeAll { $0.id == item.id }
+    do {
+      try persist(next)
+      issue = nil
+      if next.items.isEmpty { review = false }
+      refresh()
+    } catch { issue = error.localizedDescription }
+  }
+
+  func sync() async {
+    guard !saving, !changes.items.isEmpty else { return }
     saving = true
+    generation += 1
+    loading = false
+    issue = nil
+    review = false
+    let api = service
     defer { saving = false }
-    try await service.delete(e.workspace_id, e.id)
-    records.removeAll { $0.id == e.id }
-    rankChoices()
-    editor = nil
-    refresh()
+    do {
+      // Check the original versions before sending any changes, including edits moved to other days.
+      if !demo && AccountHelper.executable != nil {
+        let status: [String: String] = try await AccountHelper.call(["status"])
+        guard status["access"] == Permission.write.rawValue else {
+          throw Problem("The account helper needs Read and write access to sync.")
+        }
+      }
+      let days = Set(changes.items.map { Clock.day(($0.original ?? $0.entry).begin) })
+      var fresh = [Entry]()
+      for day in days {
+        fresh += try await api.entries(from: day, until: Clock.shift(day, 1))
+      }
+      fresh.removeAll(where: \.running)
+      if let current = try await api.current() { fresh.append(current) }
+      let batch = changes.items.sorted { !$0.entry.running && $1.entry.running }
+      for item in batch {
+        guard spaces.contains(where: { $0.id == item.entry.workspace_id }) else {
+          throw Problem("Workspace unavailable. Check your account.")
+        }
+        if let owner = item.entry.user_id, let current = remote.compactMap(\.user_id).first,
+          current != owner
+        {
+          throw Problem("Local changes belong to another account.")
+        }
+        var snapshot = fresh
+        if let running = fresh.first(where: \.running),
+          batch.contains(where: { $0.id == running.id && !$0.entry.running })
+            && item.id != running.id
+        {
+          snapshot.removeAll { $0.id == running.id }
+        }
+        try item.check(snapshot)
+        if item.original != nil && item.entry.running && AccountHelper.executable != nil && !demo {
+          throw Problem("Stop the running timer to sync its edits.")
+        }
+        if !item.deleted { _ = try item.input.validated(running: item.entry.running) }
+      }
+      for item in batch {
+        // Journal the attempt first, so an ambiguous response cannot duplicate an entry on retry.
+        var next = changes
+        guard let index = next.items.firstIndex(where: { $0.id == item.id }) else { continue }
+        next.items[index].uncertain = true
+        try persist(next)
+        let result: Entry?
+        if item.deleted {
+          try await api.delete(item.entry.workspace_id, item.id)
+          result = nil
+        } else {
+          result = try await api.save(
+            item.input, id: item.original?.id, running: item.entry.running)
+        }
+        remote.removeAll { $0.id == item.id }
+        if let result { remote.append(result) }
+        next.items.remove(at: index)
+        try persist(next)
+      }
+      saving = false
+      refresh()
+    } catch {
+      issue = error.localizedDescription
+    }
   }
 }
