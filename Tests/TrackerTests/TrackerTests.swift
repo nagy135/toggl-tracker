@@ -295,3 +295,70 @@ extension TrackerTests {
     XCTAssertEqual(restored.items.count, 1)
   }
 }
+
+extension TrackerTests {
+  func testCalendarWeekContainsSevenLocalDays() throws {
+    for value in ["2026-03-29", "2026-10-25", "2026-12-31"] {
+      let day = try Command.date(value)
+      let week = Clock.week(containing: day)
+      XCTAssertTrue(week.contains(day))
+      XCTAssertEqual(week.lowerBound, Clock.day(week.lowerBound))
+      XCTAssertEqual(Clock.shift(week.lowerBound, 7), week.upperBound)
+      XCTAssertEqual(Clock.week(containing: Clock.shift(day, 7)).lowerBound, week.upperBound)
+    }
+  }
+
+  func testCalendarClipsOvernightEntriesAndRunningTimers() throws {
+    let day = try Command.date("2026-03-10")
+    var entry = try input.validated(running: false)
+    entry.start = Clock.stamp(day.addingTimeInterval(-1800))
+    entry.stop = Clock.stamp(day.addingTimeInterval(3600))
+    entry.duration = 5400
+    let now = day.addingTimeInterval(1800)
+    let yesterday = CalendarBlock.layout([entry], on: Clock.shift(day, -1), now: now, scale: 60)
+    XCTAssertEqual(yesterday.first?.top, 1410)
+    XCTAssertEqual(yesterday.first?.height, 30)
+    let today = CalendarBlock.layout([entry], on: day, now: now, scale: 60)
+    XCTAssertEqual(today.first?.top, 0)
+    XCTAssertEqual(today.first?.height, 60)
+    entry.stop = nil
+    entry.duration = -1
+    XCTAssertEqual(CalendarBlock.layout([entry], on: day, now: now, scale: 60).first?.height, 30)
+    XCTAssertTrue(CalendarBlock.layout([entry], on: Clock.shift(day, 1), now: now, scale: 60).isEmpty)
+  }
+
+  func testCalendarOverlapsAndShortEntriesRemainClickable() throws {
+    let day = try Command.date("2026-03-10")
+    let entries = try [(0, 60), (30, 75), (60, 90), (90, 150), (150, 152), (152, 165)]
+      .enumerated().map { index, times in
+        var entry = try input.validated(running: false)
+        entry.id = index
+        entry.start = Clock.stamp(day.addingTimeInterval(Double(times.0 * 60)))
+        entry.stop = Clock.stamp(day.addingTimeInterval(Double(times.1 * 60)))
+        return entry
+      }
+    let blocks = CalendarBlock.layout(entries.reversed(), on: day, now: day, scale: 60)
+    XCTAssertEqual(blocks.map(\.lanes), [2, 2, 2, 1, 2, 2])
+    XCTAssertEqual(blocks.map(\.lane), [0, 1, 0, 0, 0, 1])
+    XCTAssertGreaterThanOrEqual(blocks.last!.height, 20)
+  }
+
+  @MainActor func testCalendarDraftStaysOnRequestedDayAndUsesThatDaysLastStop() throws {
+    let today = Clock.day(Date())
+    let store = Store()
+    store.calendarVisible = true
+    store.workspace = 3
+    var entry = try input.validated(running: false)
+    let yesterday = Clock.shift(today, -1)
+    entry.stop = Clock.stamp(try Clock.set("14:12:34", on: yesterday))
+    store.records = [entry]
+    let draft = store.draft(on: yesterday)
+    XCTAssertEqual(Clock.day(draft.date), yesterday)
+    XCTAssertEqual(draft.start, "14:12:34")
+    XCTAssertEqual(Clock.day(store.draft(on: today).date), today)
+    XCTAssertTrue(store.draft(on: today).start.isEmpty)
+    let tomorrow = Clock.shift(today, 1)
+    XCTAssertEqual(Clock.day(store.draft(on: tomorrow).date), tomorrow)
+    XCTAssertTrue(store.draft(on: tomorrow).start.isEmpty)
+  }
+}

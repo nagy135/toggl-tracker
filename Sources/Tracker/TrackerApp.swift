@@ -239,8 +239,10 @@ struct DayView: View {
   @Environment(\.scenePhase) var phase
   var body: some View {
     HStack(spacing: 0) {
-      Sidebar().disabled(store.saving)
-      Divider()
+      if !store.calendarVisible {
+        Sidebar().disabled(store.saving)
+        Divider()
+      }
       VStack(spacing: 0) {
         if store.demo { demoBanner }
         if let issue = store.issue {
@@ -252,47 +254,11 @@ struct DayView: View {
           }.padding(12).background(.orange.opacity(0.12))
         }
         header.disabled(store.saving)
-        TimelineView(.periodic(from: Date(), by: 1)) { context in
-          let rows = store.shown
-          VStack(spacing: 0) {
-            controls(now: context.date)
-            DayStrip(entries: rows, now: context.date)
-            HStack(alignment: .firstTextBaseline) {
-              Text("\(rows.count) \(rows.count == 1 ? "entry":"entries")").fontWeight(.medium)
-                .foregroundStyle(.secondary)
-              Spacer()
-              Text("Total").foregroundStyle(.secondary)
-              Text(
-                Clock.duration(rows.reduce(0) { $0 + $1.seconds(on: store.day, now: context.date) })
-              )
-              .font(.system(size: 23, weight: .semibold, design: .rounded)).monospacedDigit()
-            }.padding(.vertical, 14)
-            Divider()
-            if rows.isEmpty {
-              ContentUnavailableView(
-                "No time tracked", systemImage: "clock",
-                description: Text("Select a task to start a timer or add a past entry."))
-            } else {
-              ScrollViewReader { proxy in
-                ScrollView {
-                  LazyVStack(spacing: 0) {
-                    ForEach(rows) { e in
-                      EntryRow(entry: e, now: context.date)
-                        .background(
-                          store.focusedEntry == e.id ? Color.accentColor.opacity(0.1) : Color.clear,
-                          in: RoundedRectangle(cornerRadius: 8)
-                        )
-                        .id(e.id)
-                      Divider()
-                    }
-                  }
-                }.onChange(of: store.focusedEntry, initial: true) { _, id in
-                  if let id { proxy.scrollTo(id, anchor: .center) }
-                }
-              }.id(store.day)
-            }
-          }
-        }.padding(.horizontal, 26)
+        if store.calendarVisible {
+          WeekView().disabled(store.saving)
+        } else {
+          tracking
+        }
         Divider()
         HStack {
           Image(systemName: store.demo ? "internaldrive" : "arrow.triangle.2.circlepath")
@@ -312,6 +278,50 @@ struct DayView: View {
       }
     }
   }
+  var tracking: some View {
+    TimelineView(.periodic(from: Date(), by: 1)) { context in
+      let rows = store.shown
+      VStack(spacing: 0) {
+        controls(now: context.date)
+        DayStrip(entries: rows, now: context.date)
+        HStack(alignment: .firstTextBaseline) {
+          Text("\(rows.count) \(rows.count == 1 ? "entry":"entries")").fontWeight(.medium)
+            .foregroundStyle(.secondary)
+          Spacer()
+          Text("Total").foregroundStyle(.secondary)
+          Text(
+            Clock.duration(rows.reduce(0) { $0 + $1.seconds(on: store.day, now: context.date) })
+          )
+          .font(.system(size: 23, weight: .semibold, design: .rounded)).monospacedDigit()
+        }.padding(.vertical, 14)
+        Divider()
+        if rows.isEmpty {
+          ContentUnavailableView(
+            "No time tracked", systemImage: "clock",
+            description: Text("Select a task to start a timer or add a past entry."))
+        } else {
+          ScrollViewReader { proxy in
+            ScrollView {
+              LazyVStack(spacing: 0) {
+                ForEach(rows) { e in
+                  EntryRow(entry: e, now: context.date)
+                    .background(
+                      store.focusedEntry == e.id ? Color.accentColor.opacity(0.1) : Color.clear,
+                      in: RoundedRectangle(cornerRadius: 8)
+                    )
+                    .id(e.id)
+                  Divider()
+                }
+              }
+            }.onChange(of: store.focusedEntry, initial: true) { _, id in
+              if let id { proxy.scrollTo(id, anchor: .center) }
+            }
+          }.id(store.day)
+        }
+      }
+    }.padding(.horizontal, 26)
+  }
+
   var demoBanner: some View {
     HStack {
       Image(systemName: "flask")
@@ -325,8 +335,28 @@ struct DayView: View {
   }
   var header: some View {
     HStack(spacing: 10) {
-      Text(store.day.formatted(.dateTime.weekday(.wide).month(.wide).day())).font(
-        .system(size: 24, weight: .bold))
+      if store.calendarVisible {
+        let start = Clock.week(containing: store.day).lowerBound
+        Button {
+          store.showTracking(on: store.day)
+        } label: {
+          Label("Tracking", systemImage: "list.bullet")
+        }
+        Text((start..<Clock.shift(start, 6)).formatted(.interval.month(.abbreviated).day().year()))
+          .font(.title2.bold()).lineLimit(1).minimumScaleFactor(0.75)
+      } else {
+        ViewThatFits(in: .horizontal) {
+          Text(store.day.formatted(.dateTime.weekday(.wide).month(.wide).day()))
+          Text(store.day.formatted(.dateTime.weekday(.abbreviated).month().day()))
+          Text(store.day.formatted(.dateTime.month().day()))
+        }.font(.system(size: 24, weight: .bold)).lineLimit(1)
+        Button {
+          store.calendarVisible = true
+          store.refresh()
+        } label: {
+          Label("Calendar", systemImage: "calendar")
+        }.fixedSize()
+      }
       Spacer()
       if store.saving {
         ProgressView().controlSize(.small)
@@ -345,16 +375,16 @@ struct DayView: View {
       ).labelsHidden()
       ControlGroup {
         Button {
-          store.navigate(Clock.shift(store.day, -1))
+          store.navigate(Clock.shift(store.day, store.calendarVisible ? -7 : -1))
         } label: {
           Image(systemName: "chevron.left")
-        }.help("Previous day")
+        }.help(store.calendarVisible ? "Previous week" : "Previous day")
         Button("Today") { store.navigate(Date()) }
         Button {
-          store.navigate(Clock.shift(store.day, 1))
+          store.navigate(Clock.shift(store.day, store.calendarVisible ? 7 : 1))
         } label: {
           Image(systemName: "chevron.right")
-        }.help("Next day")
+        }.help(store.calendarVisible ? "Next week" : "Next day")
       }.fixedSize()
       if store.loading {
         ProgressView().controlSize(.small).frame(width: 24)
@@ -364,6 +394,13 @@ struct DayView: View {
         } label: {
           Image(systemName: "arrow.clockwise")
         }.help("Reload tasks and entries (⌘R)")
+      }
+      if store.calendarVisible {
+        Button {
+          store.editor = store.draft()
+        } label: {
+          Label("Add entry", systemImage: "plus")
+        }.buttonStyle(.borderedProminent).tint(.indigo).disabled(store.choices.isEmpty)
       }
     }.padding(.horizontal, 26).padding(.vertical, 22)
   }

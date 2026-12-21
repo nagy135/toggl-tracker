@@ -26,6 +26,7 @@ struct Editor: View {
         Spacer()
         if store.demo { Text("Demo").foregroundStyle(.secondary) }
         if !draft.timer {
+          if store.calendarVisible && !store.demo { Text("Date").foregroundStyle(.secondary) }
           DatePicker(
             "Start date",
             selection: Binding(

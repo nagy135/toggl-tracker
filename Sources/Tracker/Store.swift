@@ -6,6 +6,7 @@ final class Store: ObservableObject {
   @Published var demo = !UserDefaults.standard.bool(forKey: "connected")
   @Published var spaces = [Workspace]()
   @Published var workspace = UserDefaults.standard.integer(forKey: "workspace")
+  @Published var calendarVisible = false
   @Published var day = Clock.day(Date())
   @Published var choices = [Choice]()
   @Published var records = [Entry]()
@@ -102,6 +103,11 @@ final class Store: ObservableObject {
     selected = nil
     if !demo { UserDefaults.standard.set(id, forKey: "workspace") }
   }
+  func showTracking(on date: Date) {
+    calendarVisible = false
+    navigate(date)
+  }
+
   func navigate(_ date: Date) {
     focusedEntry = nil
     day = Clock.day(date)
@@ -113,7 +119,7 @@ final class Store: ObservableObject {
     let revision = generation
     let api = service
     let today = Clock.day(Date())
-    let requested = day
+    let requested = calendarVisible ? Clock.week(containing: day) : day..<Clock.shift(day, 1)
     loading = true
     issue = nil
     Task {
@@ -134,9 +140,9 @@ final class Store: ObservableObject {
         // Include one extra day for entries spanning the first midnight.
         var entries = try await api.entries(
           from: Clock.shift(range.lowerBound, -1), until: range.upperBound)
-        if !range.contains(requested) {
+        if requested.lowerBound < range.lowerBound || requested.upperBound > range.upperBound {
           let others = try await api.entries(
-            from: Clock.shift(requested, -1), until: Clock.shift(requested, 1))
+            from: Clock.shift(requested.lowerBound, -1), until: requested.upperBound)
           let seen = Set(entries.map(\.id))
           entries += others.filter { !seen.contains($0.id) }
         }
@@ -157,8 +163,14 @@ final class Store: ObservableObject {
   func resolve(_ e: Entry) -> Choice {
     choices.first { $0.id == e.key } ?? e.recordedChoice
   }
-  func draft(_ choice: Choice? = nil) -> Draft {
-    Draft(choice: choice ?? currentChoice, day: day, records: records)
+  func draft(_ choice: Choice? = nil, on date: Date? = nil) -> Draft {
+    let target = date ?? day
+    // A previous day's last stop must never move a calendar draft off its chosen date.
+    let candidates =
+      calendarVisible
+      ? records.filter { $0.end.map { Calendar.current.isDate($0, inSameDayAs: target) } == true }
+      : records
+    return Draft(choice: choice ?? currentChoice, day: target, records: candidates)
   }
 
   func isLocal(_ entry: Entry) -> Bool { changes.items.contains { $0.id == entry.id } }
@@ -201,8 +213,12 @@ final class Store: ObservableObject {
     entry.task_active = draft.original?.key == entry.key ? draft.original?.task_active : true
     try stage(entry, replacing: draft.original)
     selected = entry.key
-    day = Clock.day(entry.begin)
+    let destination = Clock.day(entry.begin)
+    let needsRefresh =
+      calendarVisible ? !Clock.week(containing: day).contains(destination) : destination != day
+    day = destination
     focusedEntry = entry.id
+    if needsRefresh { refresh() }
   }
 
   func stop() {

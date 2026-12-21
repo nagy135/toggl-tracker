@@ -17,6 +17,11 @@ enum Clock {
   static func shift(_ d: Date, _ n: Int) -> Date {
     Calendar.current.date(byAdding: .day, value: n, to: d)!
   }
+  static func week(containing date: Date) -> Range<Date> {
+    let start = Calendar.current.dateInterval(of: .weekOfYear, for: date)!.start
+    return start..<shift(start, 7)
+  }
+
   // Today and the preceding 29 local calendar days, including DST changes.
   static func historyRange(today: Date) -> Range<Date> {
     let midnight = day(today)
