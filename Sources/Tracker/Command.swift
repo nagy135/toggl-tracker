@@ -95,12 +95,12 @@ enum Command {
         try expect(0)
         let spaces = try await service.workspaces()
         let all = try await service.catalogue(spaces)
-        let history = try await service.entries(
-          from: Clock.shift(now, -30), until: Clock.shift(now, 1))
+        let range = Clock.historyRange(today: now)
+        let history = try await service.entries(from: range.lowerBound, until: range.upperBound)
         try output(
-          Choice.ranked(
-            all.filter { (wid == nil || $0.workspace_id == wid) && $0.matches(search) },
-            history: history))
+          Choice.ranked(all, history: history).filter {
+            (wid == nil || $0.workspace_id == wid) && $0.matches(search)
+          })
       }
     case "current":
       try expect(0)

@@ -24,7 +24,8 @@ Choose **Connect Toggl Track** and enter a personal token from your [Track profi
 
 ## Everyday use
 
-- Pick a workspace. The sidebar lists available projects and active tasks from [Toggl's user API](https://engineering.toggl.com/docs/track/api/me/). Combinations used in the past 30 days come first, most recent at the top. Search by client, project or task.
+- Pick a workspace. The sidebar lists available projects and active tasks from [Toggl's user API](https://engineering.toggl.com/docs/track/api/me/). The Tasks tab includes active tasks found on time entries, even if they are missing from the catalog. Recently tracked tasks appear first. Search by client, project or task.
+- Open History for all entries in the selected workspace that started today or in the previous 29 local calendar days. Search descriptions, clients, projects or tasks. Click a result to jump to the entry on its day. Repeated entries and inactive tasks stay visible here.
 - Start a timer, continue a past entry with the play button or press **⌘N** to add time manually. Type local times including seconds, such as `09:14:08`. Check **Next day** when crossing midnight.
 - Click a row or timeline segment to edit. The editor supports tags, billing and task changes. Completed entries can be deleted after confirmation.
 - Use the date picker to browse history, **⌘T** for today and **⌘R** to reload tasks and entries. Daily totals clip overnight sessions at midnight.

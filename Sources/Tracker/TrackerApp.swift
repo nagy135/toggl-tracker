@@ -102,9 +102,49 @@ struct TaskLabel: View {
   }
 }
 
+struct HistoryList: View {
+  @EnvironmentObject var store: Store
+  let entries: [Entry]
+
+  var body: some View {
+    let days = Dictionary(grouping: entries) { Clock.day($0.begin) }
+    List {
+      ForEach(days.keys.sorted(by: >), id: \.self) { date in
+        Section(date.formatted(.dateTime.weekday(.abbreviated).month().day())) {
+          ForEach(days[date] ?? []) { entry in
+            let choice = store.resolve(entry)
+            let title = entry.description.flatMap { $0.isEmpty ? nil : $0 } ?? choice.title
+            Button {
+              store.day = date
+              store.selected = entry.activeTask ? choice.id : nil
+              store.focusedEntry = entry.id
+            } label: {
+              VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                  Circle().fill(choice.tint).frame(width: 8, height: 8)
+                  Text(Clock.time(entry.begin)).monospacedDigit()
+                  Spacer()
+                  if !entry.activeTask { Text("Inactive") }
+                  Text(entry.running ? "Running" : Clock.duration(entry.duration)).monospacedDigit()
+                }.font(.caption).foregroundStyle(.secondary)
+                Text(title).fontWeight(.medium).lineLimit(2)
+                Text(choice.label).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+              }.multilineTextAlignment(.leading).padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+            }.buttonStyle(.plain).help(title + " · " + choice.label)
+              .listRowBackground(
+                store.focusedEntry == entry.id ? Color.accentColor.opacity(0.14) : Color.clear)
+          }
+        }
+      }
+    }.listStyle(.sidebar).scrollContentBackground(.hidden)
+  }
+}
+
 struct Sidebar: View {
   @EnvironmentObject var store: Store
   @State private var search = ""
+  @State private var history = false
   var body: some View {
     VStack(spacing: 0) {
       Picker("Workspace", selection: Binding(get: { store.workspace }, set: store.chooseWorkspace))
@@ -112,9 +152,14 @@ struct Sidebar: View {
         ForEach(store.spaces) { w in Text(w.name).tag(w.id) }
         if store.spaces.isEmpty { Text("Workspace").tag(store.workspace) }
       }.labelsHidden().padding([.horizontal, .top], 15).controlSize(.large)
+      Picker("Show", selection: $history) {
+        Text("Tasks").tag(false)
+        Text("History").tag(true)
+      }.pickerStyle(.segmented).labelsHidden().padding(.horizontal, 14).padding(.top, 12)
       HStack {
         Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-        TextField("Search tasks and projects", text: $search).textFieldStyle(.plain)
+        TextField(history ? "Search last 30 days" : "Search tasks and projects", text: $search)
+          .textFieldStyle(.plain)
         if !search.isEmpty {
           Button {
             search = ""
@@ -125,27 +170,38 @@ struct Sidebar: View {
       }.padding(8).background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
         .padding(14)
       let options = store.available.filter { $0.matches(search) }
-      List(selection: $store.selected) {
-        ForEach([true, false], id: \.self) { recent in
-          let group = options.filter { ($0.last_used != nil) == recent }
-          if !group.isEmpty {
-            Section(recent ? "Recently tracked" : "All other tasks & projects") {
-              ForEach(group) { c in
-                TaskLabel(choice: c).padding(.vertical, 4).tag(c.id)
-                  .contextMenu {
-                    Button("Track now…") {
-                      store.editor = Draft(choice: c, day: Date(), timer: true)
-                    }.disabled(store.active != nil)
-                    Button("Add entry…") { store.editor = Draft(choice: c, day: store.day) }
-                  }
+      let entries = history ? store.history.filter { $0.matches(search) } : []
+      if history {
+        HistoryList(entries: entries)
+          .overlay {
+            if entries.isEmpty && !store.loading {
+              Text(search.isEmpty ? "No entries in the last 30 days" : "No matches")
+                .foregroundStyle(.secondary)
+            }
+          }
+      } else {
+        List(selection: $store.selected) {
+          ForEach([true, false], id: \.self) { recent in
+            let group = options.filter { ($0.last_used != nil) == recent }
+            if !group.isEmpty {
+              Section(recent ? "Tracked in the last 30 days" : "All other tasks & projects") {
+                ForEach(group) { c in
+                  TaskLabel(choice: c).padding(.vertical, 4).tag(c.id)
+                    .contextMenu {
+                      Button("Track now…") {
+                        store.editor = Draft(choice: c, day: Date(), timer: true)
+                      }.disabled(store.active != nil)
+                      Button("Add entry…") { store.editor = Draft(choice: c, day: store.day) }
+                    }
+                }
               }
             }
           }
-        }
-      }.listStyle(.sidebar).scrollContentBackground(.hidden)
-        .overlay {
-          if options.isEmpty && !store.loading { Text("No matches").foregroundStyle(.secondary) }
-        }
+        }.listStyle(.sidebar).scrollContentBackground(.hidden)
+          .overlay {
+            if options.isEmpty && !store.loading { Text("No matches").foregroundStyle(.secondary) }
+          }
+      }
       Divider()
       HStack {
         Button {
@@ -155,7 +211,9 @@ struct Sidebar: View {
           Text("Settings")
         }.buttonStyle(.plain)
         Spacer()
-        Text("\(options.count) choices").font(.caption).foregroundStyle(.secondary)
+        Text(history ? "\(entries.count) entries · 30 days" : "\(options.count) choices").font(
+          .caption
+        ).foregroundStyle(.secondary)
       }.padding(16)
     }.frame(width: 264).background(.bar)
   }
@@ -200,14 +258,23 @@ struct DayView: View {
                 "No time tracked", systemImage: "clock",
                 description: Text("Select a task to start a timer or add a past entry."))
             } else {
-              ScrollView {
-                LazyVStack(spacing: 0) {
-                  ForEach(rows) { e in
-                    EntryRow(entry: e, now: context.date)
-                    Divider()
+              ScrollViewReader { proxy in
+                ScrollView {
+                  LazyVStack(spacing: 0) {
+                    ForEach(rows) { e in
+                      EntryRow(entry: e, now: context.date)
+                        .background(
+                          store.focusedEntry == e.id ? Color.accentColor.opacity(0.1) : Color.clear,
+                          in: RoundedRectangle(cornerRadius: 8)
+                        )
+                        .id(e.id)
+                      Divider()
+                    }
                   }
+                }.onChange(of: store.focusedEntry, initial: true) { _, id in
+                  if let id { proxy.scrollTo(id, anchor: .center) }
                 }
-              }
+              }.id(store.day)
             }
           }
         }.padding(.horizontal, 26)
@@ -349,7 +416,9 @@ struct EntryRow: View {
         Image(systemName: entry.running ? "stop.fill" : "play.fill").foregroundStyle(
           entry.running ? Color.red : Color.indigo)
       }
-      .buttonStyle(.borderless).disabled(!entry.running && store.active != nil).help(
+      .buttonStyle(.borderless).disabled(
+        !entry.running && (store.active != nil || !entry.activeTask)
+      ).help(
         entry.running ? "Stop timer" : "Continue in a new timer")
     }.padding(.vertical, 14)
   }

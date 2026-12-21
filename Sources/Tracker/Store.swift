@@ -65,7 +65,9 @@ final class Store: ObservableObject {
   @Published var loading = false
   @Published var saving = false
   @Published var selected: String?
+  @Published var focusedEntry: Int?
   @Published var updated: Date?
+  private var catalogueChoices = [Choice]()
   private var generation = 0
   private var observer: NSObjectProtocol?
   private var pending: Task<Void, Never>?
@@ -73,6 +75,15 @@ final class Store: ObservableObject {
   var available: [Choice] { choices.filter { $0.workspace_id == workspace } }
   var currentChoice: Choice {
     available.first { $0.id == selected } ?? available.first ?? Choice.none(workspace)
+  }
+  var history: [Entry] {
+    let range = Clock.historyRange(today: Date())
+    return records.filter { $0.workspace_id == workspace && range.contains($0.begin) }
+      .sorted { $0.begin > $1.begin }
+  }
+  private func rankChoices() {
+    let range = Clock.historyRange(today: Date())
+    choices = Choice.ranked(catalogueChoices, history: records.filter { range.contains($0.begin) })
   }
   var shown: [Entry] {
     let end = Clock.shift(day, 1)
@@ -106,7 +117,9 @@ final class Store: ObservableObject {
   func switchMode(_ isDemo: Bool) {
     demo = isDemo
     workspace = isDemo ? 1 : UserDefaults.standard.integer(forKey: "workspace")
+    focusedEntry = nil
     selected = nil
+    catalogueChoices = []
     choices = []
     spaces = []
     records = []
@@ -120,10 +133,12 @@ final class Store: ObservableObject {
 
   func chooseWorkspace(_ id: Int) {
     workspace = id
+    focusedEntry = nil
     selected = nil
     if !demo { UserDefaults.standard.set(id, forKey: "workspace") }
   }
   func navigate(_ date: Date) {
+    focusedEntry = nil
     day = Clock.day(date)
     refresh()
   }
@@ -139,7 +154,7 @@ final class Store: ObservableObject {
       defer { if revision == generation { loading = false } }
       do {
         var spaces = self.spaces
-        var options = choices
+        var options = catalogueChoices
         if catalogue || spaces.isEmpty || options.isEmpty {
           spaces = try await api.workspaces()
           guard let first = spaces.first else { throw Problem("No accessible workspaces.") }
@@ -149,9 +164,11 @@ final class Store: ObservableObject {
           options = try await api.catalogue(spaces)
         }
         guard revision == generation else { return }
+        let range = Clock.historyRange(today: today)
+        // Include one extra day for entries spanning the first midnight.
         var entries = try await api.entries(
-          from: Clock.shift(today, -30), until: Clock.shift(today, 1))
-        if requested <= Clock.shift(today, -30) || requested > today {
+          from: Clock.shift(range.lowerBound, -1), until: range.upperBound)
+        if !range.contains(requested) {
           let others = try await api.entries(
             from: Clock.shift(requested, -1), until: Clock.shift(requested, 1))
           let seen = Set(entries.map(\.id))
@@ -162,9 +179,9 @@ final class Store: ObservableObject {
         entries.removeAll { $0.running || $0.id == timer?.id }
         if let timer { entries.append(timer) }
         active = timer
-        choices = Choice.ranked(
-          options, history: entries.filter { $0.begin >= Clock.shift(today, -30) })
+        catalogueChoices = options
         records = entries
+        rankChoices()
         updated = Date()
       } catch {
         if revision == generation { issue = error.localizedDescription }
@@ -172,11 +189,7 @@ final class Store: ObservableObject {
     }
   }
   func resolve(_ e: Entry) -> Choice {
-    choices.first { $0.id == e.key }
-      ?? Choice(
-        workspace_id: e.workspace_id, project_id: e.project_id, task_id: e.task_id,
-        project: e.project_name ?? "No project", task: e.task_name, client: e.client_name,
-        color: e.project_color, billable: e.billable ?? false)
+    choices.first { $0.id == e.key } ?? e.recordedChoice
   }
   func save(_ draft: Draft) async throws {
     let value = try draft.input()
@@ -201,7 +214,7 @@ final class Store: ObservableObject {
     records.removeAll { $0.id == entry.id }
     records.append(entry)
     if entry.running { active = entry } else if active?.id == entry.id { active = nil }
-    choices = Choice.ranked(choices, history: records)
+    rankChoices()
     refresh()
   }
   func stop() {
@@ -220,6 +233,7 @@ final class Store: ObservableObject {
     defer { saving = false }
     try await service.delete(e.workspace_id, e.id)
     records.removeAll { $0.id == e.id }
+    rankChoices()
     editor = nil
     refresh()
   }

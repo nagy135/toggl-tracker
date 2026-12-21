@@ -17,6 +17,11 @@ enum Clock {
   static func shift(_ d: Date, _ n: Int) -> Date {
     Calendar.current.date(byAdding: .day, value: n, to: d)!
   }
+  // Today and the preceding 29 local calendar days, including DST changes.
+  static func historyRange(today: Date) -> Range<Date> {
+    let midnight = day(today)
+    return shift(midnight, -29)..<shift(midnight, 1)
+  }
   static func time(_ d: Date) -> String {
     let c = Calendar.current.dateComponents([.hour, .minute, .second], from: d)
     return String(format: "%02d:%02d:%02d", c.hour!, c.minute!, c.second!)
@@ -96,6 +101,20 @@ struct Entry: Codable, Identifiable, Equatable {
     return max(0, Int(high.timeIntervalSince(max(low, begin))))
   }
   var key: String { Choice.key(workspace_id, project_id, task_id) }
+  var activeTask: Bool { project_active != false && task_active != false }
+  var recordedChoice: Choice {
+    Choice(
+      workspace_id: workspace_id, project_id: project_id, task_id: task_id,
+      project: project_name ?? project_id.map { "Project #\($0)" } ?? "No project",
+      task: task_name ?? task_id.map { "Task #\($0)" }, client: client_name,
+      color: project_color, billable: billable ?? false)
+  }
+  func matches(_ text: String) -> Bool {
+    let line = [description ?? "", recordedChoice.label, client_name ?? ""].joined(separator: " ")
+    return text.split(whereSeparator: \.isWhitespace).allSatisfy {
+      line.localizedStandardContains(String($0))
+    }
+  }
 }
 
 struct Choice: Codable, Identifiable, Hashable {
@@ -149,13 +168,21 @@ struct Choice: Codable, Identifiable, Hashable {
     return choices
   }
   static func ranked(_ choices: [Choice], history: [Entry]) -> [Choice] {
-    var dates = [String: Date]()
-    for e in history { dates[e.key] = max(dates[e.key] ?? .distantPast, e.begin) }
-    return choices.map { original in
-      var c = original
-      c.last_used = dates[c.id].map(Clock.stamp)
-      return c
-    }.sorted { a, b in
+    // Time entries can contain active tasks missing from the user's project/task lists.
+    let spaces = Set(choices.map(\.workspace_id))
+    var options = Dictionary(choices.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    var latest = [String: Entry]()
+    for entry in history where spaces.contains(entry.workspace_id) {
+      if let previous = latest[entry.key], previous.begin >= entry.begin { continue }
+      latest[entry.key] = entry
+    }
+    for (key, entry) in latest {
+      guard entry.activeTask else { continue }
+      var choice = options[key] ?? entry.recordedChoice
+      choice.last_used = Clock.stamp(entry.begin)
+      options[key] = choice
+    }
+    return options.values.sorted { a, b in
       if a.last_used != b.last_used { return (a.last_used ?? "") > (b.last_used ?? "") }
       if a.label == b.label { return a.id < b.id }
       return a.label.localizedStandardCompare(b.label) == .orderedAscending

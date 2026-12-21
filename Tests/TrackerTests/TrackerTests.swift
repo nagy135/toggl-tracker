@@ -120,3 +120,67 @@ final class TrackerTests: XCTestCase {
     }
   }
 }
+
+extension TrackerTests {
+  func testRecentTasksRecoveredFromEntriesWithEmptyCatalogue() throws {
+    let empty = Choice.catalogue(projects: [], jobs: [], workspaces: spaces)
+    var a = try input.validated(running: false)
+    a.project_name = "Product"
+    a.task_name = "Review"
+    a.client_name = "Atlas"
+    a.project_color = "#4288EE"
+    var b = a
+    b.start = "2026-03-10T10:41:13Z"
+    b.task_id = 72
+    b.task_name = "Support"
+    var newer = a
+    newer.start = "2026-03-10T10:55:03Z"
+    newer.task_name = "New review"
+    var foreign = a
+    foreign.workspace_id = 4
+    let ranked = Choice.ranked(empty, history: [newer, b, foreign, a])
+    XCTAssertEqual(ranked.map(\.task_id), [21, 72, nil])
+    XCTAssertEqual(ranked.first?.title, "New review")
+    XCTAssertEqual(ranked.first?.color, a.project_color)
+    XCTAssertEqual(ranked.first?.last_used, newer.start)
+    XCTAssertEqual(ranked.filter { $0.matches("atlas support") }.map(\.task_id), [72])
+    XCTAssertTrue(ranked[0].billable)
+    XCTAssertEqual(Choice.ranked(empty, history: []), empty)
+  }
+
+  func testHistoryIncludesTodayAndPrevious29LocalDays() throws {
+    let today = try Command.date("2026-04-04")
+    let range = Clock.historyRange(today: today.addingTimeInterval(30_000))
+    XCTAssertEqual(range.lowerBound, try Command.date("2026-03-06"))
+    XCTAssertEqual(range.upperBound, try Command.date("2026-04-05"))
+    XCTAssertFalse(range.contains(range.lowerBound.addingTimeInterval(-1)))
+    XCTAssertTrue(range.contains(range.lowerBound))
+    XCTAssertTrue(range.contains(range.upperBound.addingTimeInterval(-1)))
+    XCTAssertFalse(range.contains(range.upperBound))
+  }
+
+  @MainActor func testHistoryPreservesRepeatedAndInactiveLogsWithoutLeakingOtherDaysOrWorkspaces()
+    throws
+  {
+    let store = Store()
+    store.workspace = 3
+    let today = Clock.day(Date())
+    var a = try input.validated(running: false)
+    a.start = Clock.stamp(Clock.shift(today, -29))
+    a.task_name = "Review"
+    a.task_active = false
+    var b = a
+    b.id = 2
+    b.start = Clock.stamp(today)
+    var old = a
+    old.start = Clock.stamp(Clock.shift(today, -30))
+    var other = b
+    other.workspace_id = 4
+    store.records = [a, b, old, other]
+    store.day = Clock.shift(today, -60)
+    XCTAssertEqual(store.history.map(\.id), [2, 0])
+    XCTAssertTrue(a.matches("review layout"))
+    XCTAssertFalse(a.matches("review missing"))
+    XCTAssertEqual(Choice.ranked([.none(3)], history: store.history), [.none(3)])
+  }
+}
