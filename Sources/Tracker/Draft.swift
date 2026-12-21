@@ -1,6 +1,6 @@
 import Foundation
 
-struct Draft: Identifiable {
+struct Draft: Identifiable, Equatable {
   let id = UUID()
   var choice: Choice
   var original: Entry?
@@ -62,6 +62,19 @@ struct Draft: Identifiable {
     guard let seconds = Self.seconds(text), let a = try? Clock.set(start, on: date) else { return }
     endDate = a.addingTimeInterval(Double(seconds))
     stop = Clock.time(endDate)
+  }
+
+  func entry() throws -> Entry {
+    var entry = try input().validated(running: running)
+    entry.id = original?.id ?? 0
+    entry.user_id = original?.user_id
+    entry.project_name = choice.project
+    entry.task_name = choice.task
+    entry.client_name = choice.client
+    entry.project_color = choice.color
+    entry.at = original?.at
+    entry.task_active = original?.key == entry.key ? original?.task_active : true
+    return entry
   }
 
   func input(now: Date = Date()) throws -> LogInput {

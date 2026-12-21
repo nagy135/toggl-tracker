@@ -64,13 +64,14 @@ enum Command {
       args.removeSubrange(idx...idx + 1)
       return val
     }
-    if !demo, let helper = AccountHelper.executable {
+    if !demo, op != "tasks", let helper = AccountHelper.executable {
       let argv = ([helper.path] + arguments).map { strdup($0) } + [nil]
       defer { argv.forEach { free($0) } }
       execv(helper.path, argv)
       throw Problem("Could not launch the account helper.")
     }
-    let account = demo ? nil : try Vault.read()
+    // Helper-backed task search still authorizes reads via workspaces and entries.
+    let account = demo || AccountHelper.executable != nil ? nil : try Vault.read()
     if op == "status" {
       try expect(0)
       try output([
@@ -100,11 +101,16 @@ enum Command {
         let search = try option("--search") ?? ""
         try expect(0)
         let spaces = try await service.workspaces()
-        let all = try await service.catalogue(spaces)
+        var catalogue = demo ? TaskCatalogue() : TaskCatalogue.load()
+        catalogue.setWorkspaces(spaces)
+        if catalogue.needsRefresh {
+          catalogue.choices = try await service.catalogue(spaces)
+        }
         let range = Clock.historyRange(today: now)
         let history = try await service.entries(from: range.lowerBound, until: range.upperBound)
+        catalogue.remember(history, replacing: range)
         try output(
-          Choice.ranked(all, history: history).filter {
+          catalogue.ranked(history: history).filter {
             (wid == nil || $0.workspace_id == wid) && $0.matches(search)
           })
       }

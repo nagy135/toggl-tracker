@@ -157,6 +157,35 @@ extension TrackerTests {
     XCTAssertEqual(Choice.ranked(empty, history: []), empty)
   }
 
+  @MainActor func testDailyListRunsFromEarliestToLatestWithoutReversingHistory() {
+    let store = Store()
+    store.workspace = 3
+    let day = Clock.day(Date())
+    store.day = day
+    store.records = [3, 1, 2].map { hour in
+      let start = day.addingTimeInterval(Double(hour * 3600))
+      return Entry(
+        id: hour, workspace_id: 3, start: Clock.stamp(start),
+        stop: Clock.stamp(start.addingTimeInterval(600)), duration: 600, project_id: 77, task_id: 21)
+    }
+    XCTAssertEqual(store.shown.map(\.id), [1, 2, 3])
+    XCTAssertEqual(store.history.map(\.id), [3, 2, 1])
+  }
+
+  func testHoverPairsOneEntryAndIgnoresLateExits() {
+    var active: EntryHover?
+    EntryHover.row(1).update(&active, inside: true)
+    XCTAssertEqual(active?.id, EntryHover.segment(1).id)
+    EntryHover.segment(1).update(&active, inside: true)
+    EntryHover.row(1).update(&active, inside: false)
+    XCTAssertEqual(active, .segment(1))
+    EntryHover.segment(2).update(&active, inside: true)
+    EntryHover.segment(1).update(&active, inside: false)
+    XCTAssertEqual(active?.id, EntryHover.row(2).id)
+    EntryHover.segment(2).update(&active, inside: false)
+    XCTAssertNil(active)
+  }
+
   func testHistoryIncludesTodayAndPrevious29LocalDays() throws {
     let today = try Command.date("2026-04-04")
     let range = Clock.historyRange(today: today.addingTimeInterval(30_000))

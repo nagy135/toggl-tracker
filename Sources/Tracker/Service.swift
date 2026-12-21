@@ -31,6 +31,7 @@ enum Vault {
     return value
   }
   static func save(_ value: Account) throws {
+    try TaskCatalogue.clear()
     let encoded = try JSONEncoder().encode(value)
     let data = [kSecValueData as String: encoded]
     var add = key
@@ -45,6 +46,7 @@ enum Vault {
     }
   }
   static func remove() throws {
+    try TaskCatalogue.clear()
     let result = SecItemDelete(key as CFDictionary)
     guard result == errSecSuccess || result == errSecItemNotFound else {
       throw Problem("Keychain could not remove this account.")
@@ -140,16 +142,29 @@ struct Service {
   func catalogue(_ spaces: [Workspace]) async throws -> [Choice] {
     if demo { return Demo.choices }
     if useHelper {
-      let tasks: [Choice] = try await AccountHelper.call(["tasks"])
-      return tasks.map {
-        var c = $0
-        c.last_used = nil
-        return c
-      }
+      guard !spaces.isEmpty else { return [] }
+      return try await AccountHelper.catalogueCall(spaces.map { String($0.id) })
     }
-    let projects: [Project] = try await list("me/projects", ["meta": "true"])
-    let jobs: [Job] = try await list("me/tasks", ["meta": "true"])
-    return Choice.catalogue(projects: projects, jobs: jobs, workspaces: spaces)
+    if token == nil {
+      let account = try Vault.read()
+      return try await Service(demo: false, token: account.token).catalogue(spaces)
+    }
+    var options = [Choice]()
+    for space in spaces {
+      let root = "workspaces/\(space.id)"
+      let projects = try await CataloguePages.all(Project.self) { page, size in
+        try await request("\(root)/projects", query: [
+          "active": "true", "page": String(page), "per_page": String(size), "meta": "true",
+        ])
+      }
+      let jobs = try await CataloguePages.all(Job.self) { page, size in
+        try await request("\(root)/tasks", query: [
+          "active": "true", "page": String(page), "per_page": String(size),
+        ])
+      }
+      options += Choice.catalogue(projects: projects, jobs: jobs, workspaces: [space])
+    }
+    return options
   }
   func entries(from: Date, until: Date) async throws -> [Entry] {
     guard until > from, until.timeIntervalSince(from) < 93 * 86400 else {

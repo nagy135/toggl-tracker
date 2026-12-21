@@ -12,7 +12,13 @@ final class Store: ObservableObject {
   @Published var records = [Entry]()
   @Published var active: Entry?
   @Published var issue: String?
-  @Published var editor: Draft?
+  @Published var editor: Draft? {
+    didSet {
+      previewEntry = nil
+      if let editor { preview(editor) }
+    }
+  }
+  @Published private(set) var previewEntry: Entry?
   @Published var showAccount = false
   @Published var loading = false
   @Published var saving = false
@@ -23,7 +29,10 @@ final class Store: ObservableObject {
   private var remote = [Entry]()
   private var localError: String?
   @Published var updated: Date?
-  private var catalogueChoices = [Choice]()
+  private var catalogue = TaskCatalogue()
+  private var catalogueRefresh: Task<Void, Never>?
+  private var catalogueError: String?
+  private var lastAttempt: Date?
   private var generation = 0
   private var observer: NSObjectProtocol?
   private var pending: Task<Void, Never>?
@@ -38,22 +47,22 @@ final class Store: ObservableObject {
       .sorted { $0.begin > $1.begin }
   }
   private func rankChoices() {
-    let range = Clock.historyRange(today: Date())
-    choices = Choice.ranked(catalogueChoices, history: records.filter { range.contains($0.begin) })
+    choices = catalogue.ranked(history: records, changes: changes)
   }
-  var shown: [Entry] {
-    let end = Clock.shift(day, 1)
-    return records.filter {
-      $0.workspace_id == workspace && $0.begin < end && ($0.end ?? Date()) > day
-    }
-    .sorted { $0.begin > $1.begin }
-  }
-
   func boot() {
     guard observer == nil else { return }
     loadMode()
   }
   private func loadMode() {
+    catalogueRefresh?.cancel()
+    catalogueRefresh = nil
+    catalogueError = nil
+    lastAttempt = nil
+    catalogue = demo ? TaskCatalogue() : TaskCatalogue.load()
+    spaces = catalogue.spaces
+    if let first = spaces.first, !spaces.contains(where: { $0.id == workspace }) {
+      chooseWorkspace(first.id)
+    }
     remote = []
     changes = ChangeSet()
     localError = nil
@@ -62,7 +71,7 @@ final class Store: ObservableObject {
     }
     rebuild()
     observe()
-    refresh(catalogue: true)
+    refresh()
   }
   private func observe() {
     let center = DistributedNotificationCenter.default()
@@ -86,9 +95,6 @@ final class Store: ObservableObject {
     workspace = isDemo ? 1 : UserDefaults.standard.integer(forKey: "workspace")
     focusedEntry = nil
     selected = nil
-    catalogueChoices = []
-    choices = []
-    spaces = []
     records = []
     active = nil
     updated = nil
@@ -113,34 +119,65 @@ final class Store: ObservableObject {
     day = Clock.day(date)
     refresh()
   }
-  func refresh(catalogue: Bool = false) {
+  private func cacheCatalogue() {
+    guard !demo else { return }
+    do { try catalogue.save() } catch {
+      catalogueError = "Could not save the local task catalog. \(error.localizedDescription)"
+    }
+  }
+
+  // Navigating to another date must not cancel an in-progress catalog download.
+  private func refreshCatalogue(_ available: [Workspace]) {
+    guard catalogueRefresh == nil else { return }
+    let api = service
+    lastAttempt = Date()
+    catalogueRefresh = Task {
+      do {
+        let options = try await api.catalogue(available)
+        guard !Task.isCancelled else { return }
+        catalogue.choices = options
+        catalogue.refreshed = Date()
+        catalogueError = nil
+        cacheCatalogue()
+        rankChoices()
+      } catch {
+        guard !Task.isCancelled else { return }
+        catalogueError = "Task catalog refresh failed. \(error.localizedDescription)"
+      }
+      catalogueRefresh = nil
+      if let catalogueError { issue = catalogueError }
+    }
+  }
+
+  func refresh(catalogue forceCatalogue: Bool = false) {
     guard !saving else { return }
     generation += 1
     let revision = generation
     let api = service
     let today = Clock.day(Date())
     let requested = calendarVisible ? Clock.week(containing: day) : day..<Clock.shift(day, 1)
+    let retryDue = lastAttempt.map { Date().timeIntervalSince($0) > 300 } ?? true
+    let fetchTasks = forceCatalogue || (catalogue.needsRefresh && retryDue)
     loading = true
     issue = nil
     Task {
       defer { if revision == generation { loading = false } }
       do {
-        var spaces = self.spaces
-        var options = catalogueChoices
-        if catalogue || spaces.isEmpty || options.isEmpty {
-          spaces = try await api.workspaces()
-          guard let first = spaces.first else { throw Problem("No accessible workspaces.") }
+        if spaces.isEmpty || fetchTasks || updated == nil {
+          let available = try await api.workspaces()
           guard revision == generation else { return }
-          self.spaces = spaces
+          guard let first = available.first else { throw Problem("No accessible workspaces.") }
+          spaces = available
+          catalogue.setWorkspaces(available)
           if !spaces.contains(where: { $0.id == workspace }) { chooseWorkspace(first.id) }
-          options = try await api.catalogue(spaces)
+          if fetchTasks || (catalogue.needsRefresh && retryDue) { refreshCatalogue(available) }
+          rankChoices()
         }
-        guard revision == generation else { return }
         let range = Clock.historyRange(today: today)
-        // Include one extra day for entries spanning the first midnight.
-        var entries = try await api.entries(
-          from: Clock.shift(range.lowerBound, -1), until: range.upperBound)
-        if requested.lowerBound < range.lowerBound || requested.upperBound > range.upperBound {
+        // Seed older usage once, then keep the last use when it leaves the History tab.
+        let start = Clock.shift(today, updated == nil && catalogue.refreshed == nil ? -89 : -30)
+        var entries = try await api.entries(from: start, until: range.upperBound)
+        if requested.lowerBound < start || requested.upperBound > range.upperBound {
           let others = try await api.entries(
             from: Clock.shift(requested.lowerBound, -1), until: requested.upperBound)
           let seen = Set(entries.map(\.id))
@@ -150,10 +187,11 @@ final class Store: ObservableObject {
         guard revision == generation else { return }
         entries.removeAll { $0.running || $0.id == timer?.id }
         if let timer { entries.append(timer) }
-        catalogueChoices = options
+        catalogue.remember(entries, replacing: start..<range.upperBound)
+        cacheCatalogue()
         remote = entries
         rebuild()
-        issue = localError
+        issue = localError ?? catalogueError
         updated = Date()
       } catch {
         if revision == generation { issue = error.localizedDescription }
@@ -171,6 +209,48 @@ final class Store: ObservableObject {
       ? records.filter { $0.end.map { Calendar.current.isDate($0, inSameDayAs: target) } == true }
       : records
     return Draft(choice: choice ?? currentChoice, day: target, records: candidates)
+  }
+
+  // Keep the last valid geometry while a time field is partially typed.
+  func preview(_ draft: Draft) {
+    guard editor?.id == draft.id, !draft.timer,
+      let entry = try? draft.entry(), entry != previewEntry else { return }
+    previewEntry = entry
+  }
+
+  var displayDay: Date { previewEntry.map { Clock.day($0.begin) } ?? day }
+
+  private func displayedEntries(in range: Range<Date>) -> [Entry] {
+    var entries = records.filter {
+      $0.workspace_id == workspace && $0.id != previewEntry?.id
+        && $0.begin < range.upperBound && ($0.end ?? .distantFuture) > range.lowerBound
+    }
+    if let previewEntry { entries.append(previewEntry) }
+    return entries
+  }
+
+  var calendarEntries: [Entry] {
+    displayedEntries(in: Clock.week(containing: displayDay))
+  }
+
+  var shown: [Entry] {
+    let start = displayDay
+    return displayedEntries(in: start..<Clock.shift(start, 1))
+      .sorted { $0.begin == $1.begin ? $0.id < $1.id : $0.begin < $1.begin }
+  }
+
+  // A touching end and start are consecutive, not an overlap.
+  func previewOverlaps(now: Date) -> [Int: Range<Date>] {
+    guard let draft = previewEntry else { return [:] }
+    let start = draft.begin
+    let end = draft.end ?? now
+    var overlaps = [Int: Range<Date>]()
+    for entry in records where entry.workspace_id == draft.workspace_id && entry.id != draft.id {
+      let lower = max(start, entry.begin)
+      let upper = min(end, entry.end ?? now)
+      if lower < upper { overlaps[entry.id] = lower..<upper }
+    }
+    return overlaps
   }
 
   func isLocal(_ entry: Entry) -> Bool { changes.items.contains { $0.id == entry.id } }
@@ -201,16 +281,9 @@ final class Store: ObservableObject {
 
   func save(_ draft: Draft) throws {
     if draft.timer && active != nil { throw Problem("Stop your running timer first.") }
-    let input = try draft.input()
-    var entry = try input.validated(running: draft.running)
-    entry.id = draft.original?.id ?? -(Int.random(in: 1...Int.max))
-    entry.user_id = draft.original?.user_id ?? remote.compactMap(\.user_id).first
-    entry.project_name = draft.choice.project
-    entry.task_name = draft.choice.task
-    entry.client_name = draft.choice.client
-    entry.project_color = draft.choice.color
-    entry.at = draft.original?.at
-    entry.task_active = draft.original?.key == entry.key ? draft.original?.task_active : true
+    var entry = try draft.entry()
+    if draft.original == nil { entry.id = -(Int.random(in: 1...Int.max)) }
+    if entry.user_id == nil { entry.user_id = remote.compactMap(\.user_id).first }
     try stage(entry, replacing: draft.original)
     selected = entry.key
     let destination = Clock.day(entry.begin)
@@ -233,10 +306,11 @@ final class Store: ObservableObject {
     try stage(entry, replacing: entry, delete: true)
   }
 
-  func discard(_ item: LocalChange) {
-    guard !saving else { return }
+  func discard(_ items: [LocalChange]) {
+    guard !saving, !items.isEmpty else { return }
+    let ids = Set(items.map(\.id))
     var next = changes
-    next.items.removeAll { $0.id == item.id }
+    next.items.removeAll { ids.contains($0.id) }
     do {
       try persist(next)
       issue = nil

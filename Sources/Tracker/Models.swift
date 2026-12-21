@@ -52,7 +52,7 @@ struct Workspace: Codable, Identifiable, Hashable {
   var name: String
 }
 
-struct Project: Codable {
+struct Project: Codable, Identifiable {
   var id: Int
   var name: String
   var workspace_id: Int
@@ -62,9 +62,10 @@ struct Project: Codable {
   var client_name: String?
   var color: String?
   var template: Bool?
+  var total_count: Int?
 }
 
-struct Job: Codable {
+struct Job: Codable, Identifiable {
   var id: Int
   var name: String
   var project_id: Int
@@ -184,7 +185,7 @@ struct Choice: Codable, Identifiable, Hashable {
     for (key, entry) in latest {
       guard entry.activeTask else { continue }
       var choice = options[key] ?? entry.recordedChoice
-      choice.last_used = Clock.stamp(entry.begin)
+      choice.last_used = max(choice.last_used ?? "", Clock.stamp(entry.begin))
       options[key] = choice
     }
     return options.values.sorted { a, b in
@@ -244,10 +245,14 @@ struct LogInput: Codable {
 
 struct CollectionResponse<T: Decodable>: Decodable {
   let items: [T]
-  enum Key: String, CodingKey { case items, data }
+  var total: Int?
+  var pageSize: Int?
+  enum Key: String, CodingKey { case items, data, total_count, per_page }
   init(from decoder: Decoder) throws {
     if let c = try? decoder.container(keyedBy: Key.self) {
       items = try c.decode([T].self, forKey: c.contains(.items) ? .items : .data)
+      total = try c.decodeIfPresent(Int.self, forKey: .total_count)
+      pageSize = try c.decodeIfPresent(Int.self, forKey: .per_page)
     } else {
       items = try decoder.singleValueContainer().decode([T].self)
     }

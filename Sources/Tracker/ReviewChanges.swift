@@ -2,22 +2,18 @@ import SwiftUI
 
 struct ReviewChanges: View {
   @EnvironmentObject var store: Store
-  @State private var discard: LocalChange?
+  @State private var pendingDiscard: [LocalChange]?
 
   var body: some View {
     let items = store.changes.syncOrder
     let ids = Set(items.map { $0.entry.workspace_id })
     let multiple = ids.count > 1
     let count = items.count == 1 ? "1 change" : "\(items.count) changes"
+    let scope = multiple ? "across \(ids.count) workspaces" : "in \(workspace(ids.first ?? store.workspace))"
     VStack(alignment: .leading, spacing: 0) {
       VStack(alignment: .leading, spacing: 6) {
         Text("Review changes").font(.title.bold())
-        Text(
-          multiple
-            ? "\(count) across \(ids.count) workspaces"
-            : "\(count) in \(workspace(ids.first ?? store.workspace))"
-        )
-        .foregroundStyle(.secondary)
+        Text("\(count) \(scope)").foregroundStyle(.secondary)
       }.padding(24)
       Divider()
       ViewThatFits(in: .vertical) {
@@ -26,25 +22,36 @@ struct ReviewChanges: View {
       }.frame(maxHeight: 386)
       Divider()
       HStack(spacing: 12) {
+        Button("Discard all…", role: .destructive) { pendingDiscard = items }
+          .interactiveHover()
+          .disabled(store.saving || items.isEmpty)
         if store.demo {
           Label("Local demo", systemImage: "internaldrive")
             .foregroundStyle(.secondary)
         }
         Spacer()
-        Button("Cancel") { store.review = false }.keyboardShortcut(.cancelAction)
+        Button("Cancel") { store.review = false }.keyboardShortcut(.cancelAction).interactiveHover()
         Button("Sync all (\(items.count))") { Task { await store.sync() } }
-          .buttonStyle(.borderedProminent).tint(.indigo)
+          .buttonStyle(.borderedProminent).tint(.indigo).interactiveHover()
           .disabled(
             store.loading || store.saving || items.isEmpty || items.contains(where: \.uncertain))
       }.controlSize(.large).padding(.horizontal, 24).padding(.vertical, 18)
     }.frame(width: 640)
       .alert(
-        "Discard this local change?",
-        isPresented: Binding(get: { discard != nil }, set: { if !$0 { discard = nil } }),
-        presenting: discard
-      ) { item in
-        Button("Discard", role: .destructive) { store.discard(item) }
+        (pendingDiscard?.count ?? 0) > 1 ? "Discard all local changes?" : "Discard this local change?",
+        isPresented: Binding(
+          get: { pendingDiscard != nil }, set: { if !$0 { pendingDiscard = nil } }),
+        presenting: pendingDiscard
+      ) { changes in
+        Button(changes.count > 1 ? "Discard all" : "Discard", role: .destructive) {
+          store.discard(changes)
+        }
         Button("Cancel", role: .cancel) {}
+      } message: { changes in
+        let target = changes.count > 1 ? "\(changes.count) changes \(scope)" : "This change"
+        let warning = changes.contains(where: \.uncertain)
+          ? " A previous sync may have succeeded. Check Toggl before discarding." : ""
+        Text("\(target) will be removed from this Mac. This cannot be undone.\(warning)")
       }
   }
 
@@ -84,9 +91,12 @@ struct ReviewChanges: View {
               .foregroundStyle(.orange)
             }
           }.frame(maxWidth: .infinity, alignment: .leading)
-          Button("Discard…") { discard = item }
-            .buttonStyle(.link).foregroundStyle(.secondary)
-            .help("Discard this local change")
+          Button { pendingDiscard = [item] } label: {
+            Text("Discard…").font(.callout.weight(.medium)).foregroundStyle(.secondary)
+              .padding(.horizontal, 8).padding(.vertical, 4)
+              .contentShape(Rectangle())
+          }.buttonStyle(.plain).fixedSize().interactiveHover(.compact)
+            .disabled(store.saving).help("Discard this local change")
         }.padding(.vertical, 18)
       }
     }.padding(.horizontal, 24)
@@ -101,7 +111,7 @@ struct ReviewChanges: View {
     )
     .font(.callout.weight(.semibold)).foregroundStyle(color)
     .padding(.horizontal, 8).padding(.vertical, 4)
-    .background(color.opacity(0.13), in: RoundedRectangle(cornerRadius: 6))
+    .background(color.opacity(0.13), in: ControlShape.compact)
   }
 
   private func times(_ entry: Entry, label: String? = nil) -> some View {

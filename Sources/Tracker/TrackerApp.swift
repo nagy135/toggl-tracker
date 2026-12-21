@@ -39,9 +39,11 @@ struct TrackerApp: App {
           store.boot()
           NSApplication.shared.activate(ignoringOtherApps: true)
         }
-        .sheet(item: $store.editor) { draft in Editor(draft: draft).environmentObject(store) }
         .sheet(isPresented: $store.review) { ReviewChanges().environmentObject(store) }
         .sheet(isPresented: $store.showAccount) { AccountView().environmentObject(store) }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) {
+          installDialogCursors($0)
+        }
         .preferredColorScheme(scheme)
         // Observe the application so the window's own preference cannot mask a system change.
         .onReceive(NSApplication.shared.publisher(for: \.effectiveAppearance)) { appearance in
@@ -52,13 +54,13 @@ struct TrackerApp: App {
     .commands {
       CommandGroup(replacing: .appSettings) {
         Button("Settings…") { store.showAccount = true }.keyboardShortcut(",").disabled(
-          store.saving)
+          store.saving || store.editor != nil)
       }
       CommandGroup(replacing: .newItem) {
         Button("New Entry…") { store.editor = store.draft() }
-          .keyboardShortcut("n").disabled(store.choices.isEmpty)
+          .keyboardShortcut("n").disabled(store.choices.isEmpty || store.editor != nil)
         Button("Refresh Tasks and Entries") { store.refresh(catalogue: true) }.keyboardShortcut("r")
-        Button("Today") { store.navigate(Date()) }.keyboardShortcut("t")
+        Button("Today") { store.navigate(Date()) }.keyboardShortcut("t").disabled(store.editor != nil)
       }
     }
     MenuBarExtra("Toggl Tracker", systemImage: store.active == nil ? "timer" : "record.circle.fill")
@@ -85,7 +87,7 @@ struct MenuContent: View {
     Button("New entry…") {
       show()
       store.editor = store.draft()
-    }.disabled(store.choices.isEmpty)
+    }.disabled(store.choices.isEmpty || store.editor != nil)
     Divider()
     Button("Quit Toggl Tracker") { NSApp.terminate(nil) }.keyboardShortcut("q")
   }
@@ -148,7 +150,9 @@ struct HistoryList: View {
                 .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }.buttonStyle(.plain).help(title + " · " + choice.label)
               .listRowBackground(
-                store.focusedEntry == entry.id ? Color.accentColor.opacity(0.14) : Color.clear)
+                ControlShape.compact
+                  .fill(store.focusedEntry == entry.id ? Color.accentColor.opacity(0.14) : .clear)
+                  .interactiveHover(.compact))
           }
         }
       }
@@ -162,15 +166,11 @@ struct Sidebar: View {
   @State private var history = false
   var body: some View {
     VStack(spacing: 0) {
-      Picker("Workspace", selection: Binding(get: { store.workspace }, set: store.chooseWorkspace))
-      {
-        ForEach(store.spaces) { w in Text(w.name).tag(w.id) }
-        if store.spaces.isEmpty { Text("Workspace").tag(store.workspace) }
-      }.labelsHidden().padding([.horizontal, .top], 15).controlSize(.large)
       Picker("Show", selection: $history) {
         Text("Tasks").tag(false)
         Text("History").tag(true)
-      }.pickerStyle(.segmented).labelsHidden().padding(.horizontal, 14).padding(.top, 12)
+      }.pickerStyle(.segmented).labelsHidden().interactiveHover()
+        .padding([.horizontal, .top], 14)
       HStack {
         Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
         TextField(history ? "Search last 30 days" : "Search tasks and projects", text: $search)
@@ -180,10 +180,10 @@ struct Sidebar: View {
             search = ""
           } label: {
             Image(systemName: "xmark.circle.fill")
-          }.buttonStyle(.plain)
+          }.buttonStyle(.plain).interactiveHover(.icon)
         }
-      }.padding(8).background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
-        .padding(14)
+      }.padding(8).background(.quaternary.opacity(0.55), in: ControlShape.row)
+        .interactiveHover(.field).padding(14)
       let options = store.available.filter { $0.matches(search) }
       let entries = history ? store.history.filter { $0.matches(search) } : []
       if history {
@@ -199,9 +199,10 @@ struct Sidebar: View {
           ForEach([true, false], id: \.self) { recent in
             let group = options.filter { ($0.last_used != nil) == recent }
             if !group.isEmpty {
-              Section(recent ? "Tracked in the last 30 days" : "All other tasks & projects") {
+              Section(recent ? "Previously tracked" : "All other tasks & projects") {
                 ForEach(group) { c in
                   TaskLabel(choice: c).padding(.vertical, 4).tag(c.id)
+                    .listRowBackground(Color.clear.interactiveHover(.compact))
                     .contextMenu {
                       Button("Track now…") {
                         store.editor = Draft(choice: c, day: Date(), timer: true)
@@ -222,14 +223,14 @@ struct Sidebar: View {
         Button {
           store.showAccount = true
         } label: {
-          Image(systemName: "gearshape")
-          Text("Settings")
-        }.buttonStyle(.plain)
+          Label("Settings", systemImage: "gearshape")
+            .padding(.horizontal, 8).padding(.vertical, 4).contentShape(Rectangle())
+        }.buttonStyle(.plain).interactiveHover(.compact)
         Spacer()
         Text(history ? "\(entries.count) entries · 30 days" : "\(options.count) choices").font(
           .caption
         ).foregroundStyle(.secondary)
-      }.padding(16)
+      }.padding(.leading, 8).padding(.trailing, 16).padding(.vertical, 12)
     }.frame(width: 264).background(.bar)
   }
 }
@@ -237,38 +238,52 @@ struct Sidebar: View {
 struct DayView: View {
   @EnvironmentObject var store: Store
   @Environment(\.scenePhase) var phase
+  @State private var calendarZoom = CalendarZoom()
+  @State private var entryHover: EntryHover?
   var body: some View {
-    HStack(spacing: 0) {
-      if !store.calendarVisible {
-        Sidebar().disabled(store.saving)
-        Divider()
+    GeometryReader { geo in
+      let placement = EditorPlacement(
+        windowWidth: geo.size.width,
+        calendarDay: store.calendarVisible ? (store.previewEntry?.begin ?? store.editor?.date) : nil)
+      HStack(spacing: 0) {
+        if !store.calendarVisible {
+          Sidebar()
+            .disabled(store.saving || store.editor != nil)
+            .opacity(store.editor == nil ? 1 : 0)
+            .accessibilityHidden(store.editor != nil)
+            .frame(width: store.editor == nil ? 264 : placement.width + 24)
+          if store.editor == nil { Divider() }
+        }
+        mainContent
+          .disabled(store.calendarVisible && store.editor != nil)
+          .allowsHitTesting(!store.calendarVisible || store.editor == nil)
       }
-      VStack(spacing: 0) {
-        if store.demo { demoBanner }
-        if let issue = store.issue {
-          HStack {
-            Image(systemName: "exclamationmark.triangle")
-            Text(issue).textSelection(.enabled)
-            Spacer()
-            Button("Retry") { store.refresh(catalogue: true) }
-          }.padding(12).background(.orange.opacity(0.12))
-        }
-        header.disabled(store.saving)
-        if store.calendarVisible {
-          WeekView().disabled(store.saving)
-        } else {
-          tracking
-        }
-        Divider()
-        HStack {
-          Image(systemName: store.demo ? "internaldrive" : "arrow.triangle.2.circlepath")
-          Text(store.demo ? "Local demo" : "Toggl Track")
-          Spacer()
-          if let updated = store.updated {
-            Text("Updated \(Clock.time(updated))").monospacedDigit()
+      .overlay {
+        if let draft = store.editor {
+          if store.calendarVisible {
+            Color.black.opacity(0.13).contentShape(Rectangle())
           }
-        }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 26).padding(.vertical, 10)
-      }.frame(maxWidth: .infinity, maxHeight: .infinity)
+          Editor(draft: draft, width: placement.width)
+            .id(draft.id)
+            .background {
+              RoundedRectangle(cornerRadius: 14)
+                .fill(.background)
+                .shadow(color: .black.opacity(0.30), radius: 22, y: 8)
+            }
+            .overlay {
+              RoundedRectangle(cornerRadius: 14).strokeBorder(.primary.opacity(0.16))
+                .allowsHitTesting(false)
+            }
+            .position(x: placement.center, y: geo.size.height / 2)
+        }
+      }
+    }
+    .toolbar {
+      if #available(macOS 26, *) {
+        viewSwitcher.sharedBackgroundVisibility(.hidden)
+      } else {
+        viewSwitcher
+      }
     }
     .onChange(of: phase) { _, state in
       if state == .active, let last = store.updated,
@@ -278,19 +293,100 @@ struct DayView: View {
       }
     }
   }
+
+  private var mainContent: some View {
+    VStack(spacing: 0) {
+      if store.demo && (store.calendarVisible || store.editor == nil) { demoBanner }
+      if store.editor == nil, let issue = store.issue {
+        HStack {
+          Image(systemName: "exclamationmark.triangle")
+          Text(issue).textSelection(.enabled)
+          Spacer()
+          Button("Retry") { store.refresh(catalogue: true) }.interactiveHover()
+        }.padding(12).background(.orange.opacity(0.12))
+      }
+      if store.calendarVisible || store.editor == nil { header.disabled(store.saving) }
+      if store.calendarVisible {
+        WeekView(zoom: $calendarZoom).disabled(store.saving)
+      } else {
+        tracking
+      }
+      Divider()
+      HStack {
+        Image(systemName: store.demo ? "internaldrive" : "arrow.triangle.2.circlepath")
+        Text(store.demo ? "Local demo" : "Toggl Track")
+        Spacer()
+        if let updated = store.updated {
+          Text("Updated \(Clock.time(updated))").monospacedDigit()
+        }
+      }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 26).padding(.vertical, 10)
+    }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+  }
+
+  private var viewSwitcher: some ToolbarContent {
+    ToolbarItem(placement: .principal) {
+      HStack(spacing: 0) {
+        viewButton("Tracking", calendar: false)
+        viewButton("Calendar", calendar: true)
+      }
+      .padding(3)
+      .background(.quaternary, in: Capsule())
+      .fixedSize()
+      .disabled(store.saving || store.editor != nil)
+    }
+  }
+
+  private func viewButton(_ title: LocalizedStringKey, calendar: Bool) -> some View {
+    let selected = store.calendarVisible == calendar
+    return Button {
+      guard !selected else { return }
+      if calendar {
+        store.calendarVisible = true
+        store.refresh()
+      } else {
+        store.showTracking(on: store.day)
+      }
+    } label: {
+      Text(title)
+        .frame(width: 78, height: 30)
+        .background(selected ? Color(nsColor: .controlBackgroundColor) : .clear, in: Capsule())
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .accessibilityAddTraits(selected ? .isSelected : [])
+    .interactiveHover(.pointerOnly)
+  }
+
   var tracking: some View {
     TimelineView(.periodic(from: Date(), by: 1)) { context in
       let rows = store.shown
+      let overlaps = store.previewOverlaps(now: context.date)
+      let editing = store.editor != nil
       VStack(spacing: 0) {
-        controls(now: context.date)
-        DayStrip(entries: rows, now: context.date)
+        if editing {
+          HStack {
+            Text(store.displayDay.formatted(.dateTime.weekday(.abbreviated).month().day().year()))
+              .font(.title2.bold())
+            Spacer()
+            if !overlaps.isEmpty {
+              Label("Overlaps \(overlaps.count) \(overlaps.count == 1 ? "entry" : "entries")",
+                    systemImage: "exclamationmark.triangle.fill")
+                .foregroundStyle(.red).font(.callout.weight(.medium))
+            } else if store.previewEntry != nil {
+              Label("Preview", systemImage: "eye").foregroundStyle(.secondary)
+            }
+          }.padding(.top, 24)
+        } else {
+          controls(now: context.date)
+        }
+        DayStrip(entries: rows, now: context.date, overlaps: overlaps, hover: $entryHover)
         HStack(alignment: .firstTextBaseline) {
           Text("\(rows.count) \(rows.count == 1 ? "entry":"entries")").fontWeight(.medium)
             .foregroundStyle(.secondary)
           Spacer()
           Text("Total").foregroundStyle(.secondary)
           Text(
-            Clock.duration(rows.reduce(0) { $0 + $1.seconds(on: store.day, now: context.date) })
+            Clock.duration(rows.reduce(0) { $0 + $1.seconds(on: store.displayDay, now: context.date) })
           )
           .font(.system(size: 23, weight: .semibold, design: .rounded)).monospacedDigit()
         }.padding(.vertical, 14)
@@ -299,27 +395,41 @@ struct DayView: View {
           ContentUnavailableView(
             "No time tracked", systemImage: "clock",
             description: Text("Select a task to start a timer or add a past entry."))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
           ScrollViewReader { proxy in
             ScrollView {
               LazyVStack(spacing: 0) {
                 ForEach(rows) { e in
-                  EntryRow(entry: e, now: context.date)
-                    .background(
-                      store.focusedEntry == e.id ? Color.accentColor.opacity(0.1) : Color.clear,
-                      in: RoundedRectangle(cornerRadius: 8)
-                    )
-                    .id(e.id)
+                  Group {
+                    if editing {
+                      PreviewRow(entry: e, now: context.date, overlap: overlaps[e.id])
+                    } else {
+                      EntryRow(entry: e, now: context.date)
+                        .entryHover(.row(e.id), active: $entryHover)
+                        .background(
+                          entryHover?.id == e.id
+                            ? store.resolve(e).tint.opacity(0.18)
+                            : store.focusedEntry == e.id ? Color.accentColor.opacity(0.1) : Color.clear,
+                          in: ControlShape.row
+                        )
+                    }
+                  }.id(e.id)
                   Divider()
                 }
               }
+            }.onChange(of: entryHover) { _, hover in
+              // Reveal an offscreen match without repositioning an already visible row.
+              if case .segment(let id) = hover { proxy.scrollTo(id) }
             }.onChange(of: store.focusedEntry, initial: true) { _, id in
-              if let id { proxy.scrollTo(id, anchor: .center) }
+              if let id, !editing { proxy.scrollTo(id, anchor: .center) }
+            }.onChange(of: store.previewEntry, initial: true) { _, preview in
+              if let preview { proxy.scrollTo(preview.id, anchor: .center) }
             }
-          }.id(store.day)
+          }.id(store.displayDay)
         }
       }
-    }.padding(.horizontal, 26)
+    }.padding(.horizontal, store.editor == nil ? 26 : 16)
   }
 
   var demoBanner: some View {
@@ -330,32 +440,22 @@ struct DayView: View {
       Spacer()
       Button(store.connected ? "Return to account" : "Connect Toggl Track…") {
         if store.connected { store.switchMode(false) } else { store.showAccount = true }
-      }
+      }.interactiveHover()
     }.padding(.horizontal, 26).padding(.vertical, 10).background(Color.indigo.opacity(0.09))
   }
   var header: some View {
     HStack(spacing: 10) {
       if store.calendarVisible {
-        let start = Clock.week(containing: store.day).lowerBound
-        Button {
-          store.showTracking(on: store.day)
-        } label: {
-          Label("Tracking", systemImage: "list.bullet")
-        }
+        let start = Clock.week(containing: store.displayDay).lowerBound
         Text((start..<Clock.shift(start, 6)).formatted(.interval.month(.abbreviated).day().year()))
           .font(.title2.bold()).lineLimit(1).minimumScaleFactor(0.75)
+        CalendarZoomControls(zoom: $calendarZoom)
       } else {
         ViewThatFits(in: .horizontal) {
           Text(store.day.formatted(.dateTime.weekday(.wide).month(.wide).day()))
           Text(store.day.formatted(.dateTime.weekday(.abbreviated).month().day()))
           Text(store.day.formatted(.dateTime.month().day()))
         }.font(.system(size: 24, weight: .bold)).lineLimit(1)
-        Button {
-          store.calendarVisible = true
-          store.refresh()
-        } label: {
-          Label("Calendar", systemImage: "calendar")
-        }.fixedSize()
       }
       Spacer()
       if store.saving {
@@ -365,14 +465,14 @@ struct DayView: View {
           store.review = true
         } label: {
           Label("\(store.changes.items.count) unsynced", systemImage: "icloud.slash")
-        }.foregroundStyle(.orange).buttonStyle(.plain).help("Review or discard local changes")
+            .padding(.horizontal, 8).padding(.vertical, 4).contentShape(Rectangle())
+        }.foregroundStyle(.orange).buttonStyle(.plain).interactiveHover(.compact)
+          .help("Review or discard local changes")
         Button("Sync…") { store.review = true }
-          .buttonStyle(.borderedProminent).tint(.indigo).help("Review changes before syncing")
+          .buttonStyle(.borderedProminent).tint(.indigo).interactiveHover()
+          .help("Review changes before syncing")
       }
-      DatePicker(
-        "Date", selection: Binding(get: { store.day }, set: store.navigate),
-        displayedComponents: .date
-      ).labelsHidden()
+      DateButton("Go to date", selection: Binding(get: { store.displayDay }, set: store.navigate))
       ControlGroup {
         Button {
           store.navigate(Clock.shift(store.day, store.calendarVisible ? -7 : -1))
@@ -385,22 +485,23 @@ struct DayView: View {
         } label: {
           Image(systemName: "chevron.right")
         }.help(store.calendarVisible ? "Next week" : "Next day")
-      }.fixedSize()
-      if store.loading {
-        ProgressView().controlSize(.small).frame(width: 24)
-      } else {
-        Button {
-          store.refresh(catalogue: true)
-        } label: {
-          Image(systemName: "arrow.clockwise")
-        }.help("Reload tasks and entries (⌘R)")
-      }
+      }.fixedSize().interactiveHover()
+      Button {
+        store.refresh(catalogue: true)
+      } label: {
+        Image(systemName: "arrow.clockwise")
+      }.interactiveHover().help("Reload tasks and entries (⌘R)")
+        .disabled(store.loading)
+        .opacity(store.loading ? 0 : 1)
+        .overlay {
+          if store.loading { ProgressView().controlSize(.small) }
+        }
       if store.calendarVisible {
         Button {
           store.editor = store.draft()
         } label: {
           Label("Add entry", systemImage: "plus")
-        }.buttonStyle(.borderedProminent).tint(.indigo).disabled(store.choices.isEmpty)
+        }.buttonStyle(.borderedProminent).tint(.indigo).interactiveHover().disabled(store.choices.isEmpty)
       }
     }.padding(.horizontal, 26).padding(.vertical, 22)
   }
@@ -418,7 +519,7 @@ struct DayView: View {
           store.stop()
         } label: {
           Label("Stop", systemImage: "stop.fill")
-        }.buttonStyle(.borderedProminent).tint(.red)
+        }.buttonStyle(.borderedProminent).tint(.red).interactiveHover()
       } else {
         TaskLabel(choice: store.currentChoice)
         Button {
@@ -426,18 +527,41 @@ struct DayView: View {
         } label: {
           Label("Start timer", systemImage: "play.fill")
         }
-        .buttonStyle(.borderedProminent).tint(.indigo)
+        .buttonStyle(.borderedProminent).tint(.indigo).interactiveHover()
       }
       Button {
         store.editor = store.draft()
       } label: {
         Label("Add entry", systemImage: "plus")
       }
-      .help("Add entry (⌘N)")
+      .interactiveHover().help("Add entry (⌘N)")
     }.controlSize(.large).padding(14).background(
       .quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12)
     )
     .disabled(store.saving || store.choices.isEmpty)
+  }
+}
+
+enum EntryHover: Equatable {
+  case row(Int), segment(Int)
+
+  var id: Int {
+    switch self {
+    case .row(let id), .segment(let id): return id
+    }
+  }
+
+  func update(_ active: inout EntryHover?, inside: Bool) {
+    // An exit from the previous target can arrive after the next enter.
+    if inside { active = self } else if active == self { active = nil }
+  }
+}
+
+private extension View {
+  func entryHover(_ target: EntryHover, active: Binding<EntryHover?>) -> some View {
+    contentShape(Rectangle())
+      .onHover { target.update(&active.wrappedValue, inside: $0) }
+      .onDisappear { target.update(&active.wrappedValue, inside: false) }
   }
 }
 
@@ -447,7 +571,7 @@ struct EntryRow: View {
   let now: Date
   var body: some View {
     let c = store.resolve(entry)
-    HStack(spacing: 13) {
+    HStack(spacing: 4) {
       Button {
         store.editor = Draft(choice: c, day: store.day, entry: entry)
       } label: {
@@ -470,8 +594,8 @@ struct EntryRow: View {
           Text(Clock.duration(entry.seconds(on: store.day, now: now))).font(
             .system(size: 15, weight: .semibold, design: .rounded)
           ).monospacedDigit().frame(width: 75, alignment: .trailing)
-        }.contentShape(Rectangle())
-      }.buttonStyle(.plain).help("Edit entry")
+        }.padding(12).contentShape(Rectangle())
+      }.buttonStyle(.plain).interactiveHover(.pointerOnly).help("Edit entry")
       Button {
         if entry.running {
           store.stop()
@@ -479,18 +603,18 @@ struct EntryRow: View {
           store.editor = Draft(choice: c, day: Date(), entry: entry, repeatEntry: true, timer: true)
         }
       } label: {
-        Image(systemName: entry.running ? "stop.fill" : "play.fill").foregroundStyle(
-          entry.running ? Color.red : Color.indigo)
+        Image(systemName: entry.running ? "stop.fill" : "play.fill")
+          .foregroundStyle(entry.running ? Color.red : Color.indigo)
+          .frame(width: 30, height: 30).contentShape(Rectangle())
       }
-      .buttonStyle(.borderless).disabled(
+      .buttonStyle(.plain).interactiveHover(.icon).disabled(
         !entry.running && (store.active != nil || !entry.activeTask)
       ).help(
         entry.running ? "Stop timer" : "Continue in a new timer")
-    }.padding(.vertical, 14)
-      .padding(.horizontal, store.isLocal(entry) ? 10 : 0)
+    }.padding(.vertical, 2).padding(.trailing, 6)
       .overlay {
         if store.isLocal(entry) {
-          RoundedRectangle(cornerRadius: 9).strokeBorder(
+          ControlShape.row.strokeBorder(
             .orange, style: StrokeStyle(lineWidth: 1.5, dash: [5, 3])
           ).allowsHitTesting(false)
         }
@@ -498,41 +622,116 @@ struct EntryRow: View {
   }
 }
 
+private struct PreviewRow: View {
+  @EnvironmentObject var store: Store
+  let entry: Entry
+  let now: Date
+  let overlap: Range<Date>?
+
+  var body: some View {
+    let choice = store.resolve(entry)
+    let draft = entry.id == store.previewEntry?.id
+    let tint = overlap == nil ? choice.tint : Color.red
+    HStack(spacing: 10) {
+      RoundedRectangle(cornerRadius: 2).fill(choice.tint).frame(width: 4, height: 35)
+      VStack(alignment: .leading, spacing: 4) {
+        HStack(spacing: 6) {
+          if draft {
+            Text("Draft").foregroundStyle(.indigo).font(.caption.bold())
+          }
+          Text(entry.description.flatMap { $0.isEmpty ? nil : $0 } ?? choice.title)
+            .font(.headline)
+        }
+        Text(choice.label).foregroundStyle(.secondary).font(.callout)
+        if let overlap {
+          Label("Overlap  \(Clock.time(overlap.lowerBound)) – \(Clock.time(overlap.upperBound))",
+                systemImage: "exclamationmark.triangle.fill")
+            .font(.caption.monospacedDigit()).foregroundStyle(.red)
+        }
+      }.lineLimit(1)
+      Spacer(minLength: 0)
+      VStack(alignment: .trailing, spacing: 4) {
+        Text(Clock.duration(entry.seconds(on: store.displayDay, now: now))).font(.headline)
+        Text("\(Clock.time(entry.begin)) – \(entry.end.map(Clock.time) ?? "Running")")
+          .font(.caption).foregroundStyle(.secondary)
+      }.monospacedDigit().fixedSize()
+    }
+    .padding(12)
+    .background(tint.opacity(draft ? 0.16 : overlap == nil ? 0 : 0.08), in: ControlShape.row)
+    .overlay {
+      if draft { ControlShape.row.strokeBorder(choice.tint, lineWidth: 2) }
+    }
+  }
+}
+
 struct DayStrip: View {
   @EnvironmentObject var store: Store
   let entries: [Entry]
   let now: Date
+  let overlaps: [Int: Range<Date>]
+  @Binding var hover: EntryHover?
+
   var body: some View {
-    let low = Clock.day(store.day)
+    let low = store.displayDay
     let high = Clock.shift(low, 1)
     let earliest = entries.map(\.begin).min() ?? low.addingTimeInterval(9 * 3600)
     let latest = entries.map { $0.end ?? now }.max() ?? low.addingTimeInterval(17 * 3600)
     let a = max(low, Calendar.current.dateInterval(of: .hour, for: earliest)?.start ?? low)
     let b = min(high, Calendar.current.dateInterval(of: .hour, for: latest)?.end ?? high)
     let span = max(b.timeIntervalSince(a), 1)
+    let editing = store.editor != nil
     VStack(spacing: 6) {
       GeometryReader { geo in
         let scale = geo.size.width / span
         ZStack(alignment: .leading) {
           Rectangle().fill(.quaternary).frame(height: 22)
           ForEach(entries) { e in
-            Button {
-              store.editor = Draft(choice: store.resolve(e), day: store.day, entry: e)
-            } label: {
-              Rectangle().fill(store.resolve(e).tint)
-                .frame(
-                  width: max(1, Double(e.seconds(on: store.day, now: now)) * scale - 1), height: 22
-                )
-                .overlay {
-                  if store.isLocal(e) {
-                    Rectangle().strokeBorder(
-                      .orange, style: StrokeStyle(lineWidth: 3, dash: [5, 3])
-                    )
-                    .background(.black.opacity(0.24))
-                  }
+            let draft = e.id == store.previewEntry?.id
+            let highlighted = editing ? draft : hover?.id == e.id
+            let segment = Rectangle().fill(store.resolve(e).tint)
+              .frame(
+                width: max(draft ? 3 : 1, Double(e.seconds(on: low, now: now)) * scale - 1),
+                height: 22
+              )
+              .overlay {
+                if highlighted {
+                  Rectangle().fill(.white.opacity(0.22))
+                  Rectangle().strokeBorder(.white.opacity(0.9), lineWidth: 2)
                 }
-            }.buttonStyle(.plain).offset(x: max(0, e.begin.timeIntervalSince(a)) * scale)
-              .help(e.description ?? store.resolve(e).title)
+                if !draft && store.isLocal(e) {
+                  Rectangle().strokeBorder(
+                    .orange, style: StrokeStyle(lineWidth: 3, dash: [5, 3])
+                  )
+                  .background(.black.opacity(0.24))
+                }
+              }
+            Group {
+              if editing {
+                segment
+              } else {
+                Button {
+                  store.editor = Draft(choice: store.resolve(e), day: store.day, entry: e)
+                } label: { segment }
+                  .buttonStyle(.plain).interactiveHover(.pointerOnly)
+                  .entryHover(.segment(e.id), active: $hover)
+                  .help(e.description ?? store.resolve(e).title)
+              }
+            }
+            .opacity(highlighted || (editing ? store.previewEntry == nil : hover == nil) ? 1 : 0.6)
+            .zIndex(highlighted ? 1 : 0)
+            .offset(x: max(0, e.begin.timeIntervalSince(a)) * scale)
+          }
+          ForEach(Array(overlaps.keys), id: \.self) { id in
+            if let range = overlaps[id] {
+              let start = max(a, range.lowerBound)
+              let end = min(b, range.upperBound)
+              if start < end {
+                OverlapBand()
+                  .frame(width: max(2, end.timeIntervalSince(start) * scale), height: 18)
+                  .offset(x: start.timeIntervalSince(a) * scale)
+                  .zIndex(2)
+              }
+            }
           }
         }.clipShape(RoundedRectangle(cornerRadius: 6))
       }.frame(height: 22)
@@ -543,5 +742,19 @@ struct DayStrip: View {
         }
       }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
     }.padding(.top, 23)
+  }
+}
+
+private struct OverlapBand: View {
+  var body: some View {
+    Canvas { context, size in
+      context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.red))
+      var stripes = Path()
+      for x in stride(from: CGFloat.zero, to: size.width + size.height, by: 7) {
+        stripes.move(to: CGPoint(x: x, y: 0))
+        stripes.addLine(to: CGPoint(x: x - size.height, y: size.height))
+      }
+      context.stroke(stripes, with: .color(.white.opacity(0.5)), lineWidth: 2)
+    }.clipped()
   }
 }
