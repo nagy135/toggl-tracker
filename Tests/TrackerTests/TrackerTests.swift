@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 
 @testable import Tracker
@@ -11,6 +12,14 @@ final class TrackerTests: XCTestCase {
   let input = LogInput(
     workspace_id: 3, description: "Check layout", start: "2026-03-10T09:14:08+01:00",
     stop: "2026-03-10T09:44:53+01:00", project_id: 77, task_id: 21, billable: true)
+
+  func testAppearanceFollowsMacAndDefaultsToDark() throws {
+    let light = try XCTUnwrap(NSAppearance(named: .aqua))
+    let dark = try XCTUnwrap(NSAppearance(named: .darkAqua))
+    XCTAssertEqual(ColorScheme.systemAppearance(light), .light)
+    XCTAssertEqual(ColorScheme.systemAppearance(dark), .dark)
+    XCTAssertEqual(ColorScheme.systemAppearance(nil), .dark)
+  }
 
   func testSecondsAndZone() throws {
     let output = try input.validated(running: false)

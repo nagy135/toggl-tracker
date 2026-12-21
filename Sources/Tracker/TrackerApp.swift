@@ -21,8 +21,16 @@ struct Launcher {
   }
 }
 
+extension ColorScheme {
+  static func systemAppearance(_ appearance: NSAppearance?) -> ColorScheme {
+    appearance?.bestMatch(from: [.aqua, .darkAqua]) == .aqua ? .light : .dark
+  }
+}
+
 struct TrackerApp: App {
   @StateObject private var store = Store()
+  @State private var scheme = ColorScheme.systemAppearance(NSApplication.shared.effectiveAppearance)
+
   var body: some Scene {
     Window("Toggl Tracker", id: "tracker") {
       DayView().environmentObject(store)
@@ -34,6 +42,11 @@ struct TrackerApp: App {
         .sheet(item: $store.editor) { draft in Editor(draft: draft).environmentObject(store) }
         .sheet(isPresented: $store.review) { ReviewChanges().environmentObject(store) }
         .sheet(isPresented: $store.showAccount) { AccountView().environmentObject(store) }
+        .preferredColorScheme(scheme)
+        // Observe the application so the window's own preference cannot mask a system change.
+        .onReceive(NSApplication.shared.publisher(for: \.effectiveAppearance)) { appearance in
+          scheme = .systemAppearance(appearance)
+        }
     }
     .defaultSize(width: 1120, height: 740)
     .commands {

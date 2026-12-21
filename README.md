@@ -30,6 +30,8 @@ Choose **Connect Toggl Track** and enter a personal token from your [Track profi
 
 ## Everyday use
 
+The window and its dialogs follow the Mac’s light or dark appearance as it changes. If macOS cannot identify the appearance, Toggl Tracker uses dark mode.
+
 - Pick a workspace. The sidebar lists available projects and active tasks from [Toggl's user API](https://engineering.toggl.com/docs/track/api/me/). The Tasks tab includes active tasks found on time entries, even if they are missing from the catalog. Recently tracked tasks appear first. Search by client, project or task.
 - Open History for all entries in the selected workspace that started today or in the previous 29 local calendar days. Search descriptions, clients, projects or tasks. Click a result to jump to the entry on its day. Repeated entries and inactive tasks stay visible here.
 - Press **⌘N** to add time. Today’s start defaults to the latest completed entry in this workspace, including local changes. End defaults to now. With no previous entry in the loaded history, enter a start manually.
