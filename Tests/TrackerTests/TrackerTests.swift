@@ -232,6 +232,25 @@ extension TrackerTests {
     XCTAssertTrue(try again.input().billable)
   }
 
+  func testReviewShowsOriginalForDeletionAndStartsTimerLast() throws {
+    var original = try input.validated(running: false)
+    original.id = 42
+    var edited = original
+    edited.task_id = 72
+    var timer = original
+    timer.id = -1
+    timer.duration = -1
+    timer.stop = nil
+    var changes = ChangeSet()
+    try changes.stage(timer, replacing: nil)
+    try changes.stage(edited, replacing: original)
+    XCTAssertEqual(changes.syncOrder.map(\.reviewedEntry), [edited, timer])
+    try changes.stage(edited, replacing: edited, delete: true)
+    XCTAssertEqual(changes.syncOrder.map(\.reviewedEntry), [original, timer])
+    XCTAssertTrue(changes.syncOrder[0].deleted)
+    XCTAssertNil(changes.syncOrder[1].original)
+  }
+
   func testPendingChangesSurviveRefreshRestartAndConflicts() throws {
     var initial = try input.validated(running: false)
     initial.id = 42

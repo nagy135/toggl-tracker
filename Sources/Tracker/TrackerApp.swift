@@ -323,8 +323,8 @@ struct DayView: View {
         } label: {
           Label("\(store.changes.items.count) unsynced", systemImage: "icloud.slash")
         }.foregroundStyle(.orange).buttonStyle(.plain).help("Review or discard local changes")
-        Button("Sync all") { Task { await store.sync() } }
-          .buttonStyle(.borderedProminent).tint(.indigo).disabled(store.loading)
+        Button("Sync…") { store.review = true }
+          .buttonStyle(.borderedProminent).tint(.indigo).help("Review changes before syncing")
       }
       DatePicker(
         "Date", selection: Binding(get: { store.day }, set: store.navigate),

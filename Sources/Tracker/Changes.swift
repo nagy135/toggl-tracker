@@ -7,6 +7,9 @@ struct LocalChange: Codable, Identifiable {
   var uncertain = false
   var id: Int { entry.id }
 
+  // A deletion removes the remote version, even if a local edit preceded it.
+  var reviewedEntry: Entry { deleted ? (original ?? entry) : entry }
+
   func check(_ fresh: [Entry]) throws {
     guard !uncertain else {
       throw Problem(
@@ -40,6 +43,10 @@ struct LocalChange: Codable, Identifiable {
 
 struct ChangeSet: Codable {
   var items = [LocalChange]()
+  var syncOrder: [LocalChange] {
+    items.sorted { !$0.entry.running && $1.entry.running }
+  }
+
   func merged(with remote: [Entry]) -> [Entry] {
     let ids = Set(items.map(\.id))
     return remote.filter { !ids.contains($0.id) } + items.filter { !$0.deleted }.map(\.entry)

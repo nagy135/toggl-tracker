@@ -150,51 +150,6 @@ struct Editor: View {
   }
 }
 
-struct ReviewChanges: View {
-  @EnvironmentObject var store: Store
-  @State private var discard: LocalChange?
-  var body: some View {
-    VStack(alignment: .leading, spacing: 14) {
-      Text("Local changes").font(.title2.bold())
-      ScrollView {
-        ForEach(store.changes.items) { item in
-          let entry = item.entry
-          HStack {
-            VStack(alignment: .leading, spacing: 4) {
-              Text(
-                item.uncertain
-                  ? "Check Toggl before retrying"
-                  : (item.deleted ? "Delete" : (item.original == nil ? "Add" : "Edit"))
-              ).foregroundStyle(.orange)
-              Text(entry.recordedChoice.label).fontWeight(.medium)
-              Text(
-                entry.begin.formatted(.dateTime.month().day()) + "   " + Clock.time(entry.begin)
-                  + " – " + (entry.end.map(Clock.time) ?? "Running")
-              ).monospacedDigit()
-            }
-            Spacer()
-            Button("Discard…") { discard = item }
-          }.padding(.vertical, 5)
-          Divider()
-        }
-      }.frame(maxHeight: 310)
-      HStack {
-        Spacer()
-        Button("Close") { store.review = false }.keyboardShortcut(.cancelAction)
-        Button("Sync all") { Task { await store.sync() } }.buttonStyle(.borderedProminent)
-      }
-    }.padding(24).frame(width: 470)
-      .alert(
-        "Discard this local change?",
-        isPresented: Binding(get: { discard != nil }, set: { if !$0 { discard = nil } }),
-        presenting: discard
-      ) { item in
-        Button("Discard", role: .destructive) { store.discard(item) }
-        Button("Cancel", role: .cancel) {}
-      }
-  }
-}
-
 struct AccountView: View {
   @EnvironmentObject var store: Store
   @Environment(\.dismiss) private var dismiss

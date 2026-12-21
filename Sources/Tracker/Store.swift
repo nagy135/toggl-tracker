@@ -253,7 +253,7 @@ final class Store: ObservableObject {
       }
       fresh.removeAll(where: \.running)
       if let current = try await api.current() { fresh.append(current) }
-      let batch = changes.items.sorted { !$0.entry.running && $1.entry.running }
+      let batch = changes.syncOrder
       for item in batch {
         guard spaces.contains(where: { $0.id == item.entry.workspace_id }) else {
           throw Problem("Workspace unavailable. Check your account.")
