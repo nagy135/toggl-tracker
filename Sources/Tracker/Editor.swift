@@ -5,6 +5,7 @@ struct Editor: View {
   @State var draft: Draft
   var width: CGFloat = 520
   @State private var search = ""
+  @State private var searching = false
   @State private var failure: String?
   @State private var confirmDelete = false
   @FocusState private var editingDuration: Bool
@@ -83,29 +84,14 @@ struct Editor: View {
           }.padding(.top, -9)
         }
       }
-      HStack {
-        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-        TextField("Search tasks and projects", text: $search).textFieldStyle(.plain)
-        if !search.isEmpty {
-          Button {
-            search = ""
-          } label: {
-            Image(systemName: "xmark.circle.fill")
-          }.buttonStyle(.plain).interactiveHover(.icon)
-        }
-      }.padding(9).background(.quaternary.opacity(0.55), in: ControlShape.row)
-        .interactiveHover(.field)
-      ScrollView {
-        LazyVStack(spacing: 0) {
-          ForEach(
-            store.choices.filter {
-              $0.workspace_id == draft.choice.workspace_id && $0.matches(search)
-            }
-          ) { c in
-            EditorTaskRow(choice: c, selection: $draft.choice)
-          }
-        }
-      }.frame(height: 216)
+      projectAndTask
+      descriptionFields
+      HStack(spacing: 12) {
+        Toggle("Billable", isOn: $draft.billable).toggleStyle(.switch).interactiveHover()
+        Spacer()
+        Text(draft.choice.billable ? "Default · Billable" : "Default · Non-billable")
+          .font(.callout).foregroundStyle(.secondary)
+      }
       if let failure {
         Text(failure).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
       }
@@ -126,6 +112,96 @@ struct Editor: View {
       }.controlSize(.large)
     }.disabled(store.saving).interactiveDismissDisabled(store.saving).padding(24).frame(width: width)
       .onChange(of: draft) { _, value in store.preview(value) }
+      .onChange(of: store.displayDay, initial: true) { _, _ in store.refreshPreviewIfNeeded() }
+  }
+
+  private var projectAndTask: some View {
+    let choice = draft.choice
+    let siblings = store.choices.filter {
+      $0.workspace_id == choice.workspace_id && $0.project_id == choice.project_id
+    }
+    return VStack(alignment: .leading, spacing: 8) {
+      Button {
+        search = ""
+        searching = true
+      } label: {
+        HStack(spacing: 9) {
+          Circle().fill(choice.tint).frame(width: 9, height: 9)
+          Text(choice.project).fontWeight(.medium).lineLimit(1)
+          Spacer(minLength: 0)
+          Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+          Text("Change…").foregroundStyle(.secondary)
+        }.padding(10).background(.quaternary.opacity(0.55), in: ControlShape.row)
+          .contentShape(Rectangle())
+      }.buttonStyle(.plain).interactiveHover(.row)
+        .help("Search all projects and tasks")
+        .popover(isPresented: $searching) { taskSearch }
+      if choice.task_id != nil || siblings.contains(where: { $0.task_id != nil }) {
+        Picker("Task", selection: $draft.choice) {
+          if !siblings.contains(where: { $0.id == choice.id }) {
+            Text(choice.task ?? "No task").tag(choice)
+          }
+          ForEach(siblings.sorted { ($0.task ?? "") < ($1.task ?? "") }) { option in
+            Text(option.task ?? "No task (project only)").tag(option.id == choice.id ? choice : option)
+          }
+        }.frame(maxWidth: .infinity).interactiveHover()
+      }
+    }
+  }
+
+  private var taskSearch: some View {
+    VStack(spacing: 8) {
+      HStack {
+        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+        TextField("Search tasks and projects", text: $search).textFieldStyle(.plain)
+        if !search.isEmpty {
+          Button {
+            search = ""
+          } label: {
+            Image(systemName: "xmark.circle.fill")
+          }.buttonStyle(.plain).interactiveHover(.icon)
+        }
+      }.padding(9).background(.quaternary.opacity(0.55), in: ControlShape.row)
+        .interactiveHover(.field)
+      ScrollView {
+        LazyVStack(spacing: 0) {
+          ForEach(
+            store.choices.filter {
+              $0.workspace_id == draft.choice.workspace_id && $0.matches(search)
+            }
+          ) { c in
+            EditorTaskRow(choice: c, selection: $draft.choice) { searching = false }
+          }
+        }
+      }.frame(height: 264)
+    }.padding(12).frame(width: width - 24)
+  }
+
+  private var descriptionFields: some View {
+    let hasProject = draft.choice.project_id != nil
+    let suffix = hasProject && draft.includeTitle
+    return VStack(alignment: .leading, spacing: 8) {
+      HStack {
+        Text("Description").fontWeight(.medium)
+        Spacer()
+        if hasProject {
+          Picker("Description format", selection: $draft.includeTitle) {
+            Text(draft.choice.task_id == nil ? "Project + suffix" : "Task + suffix").tag(true)
+            Text("Custom").tag(false)
+          }.labelsHidden().pickerStyle(.segmented).fixedSize().interactiveHover()
+        }
+      }
+      TextField(suffix ? "Add a suffix (optional)" : "What did you do?", text: $draft.notes, axis: .vertical)
+        .lineLimit(1...3).textFieldStyle(.plain).padding(10)
+        .background(.quaternary.opacity(0.55), in: ControlShape.row).interactiveHover(.field)
+      if suffix {
+        Text(draft.description).foregroundStyle(.secondary).font(.callout)
+          .lineLimit(2).help(draft.description)
+      } else if draft.emptyCustomDescription {
+        Text("The description is empty. Your workspace may require one.")
+          .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+      }
+    }
   }
 
   private func field(_ title: String, _ value: Binding<String>) -> some View {
@@ -145,6 +221,7 @@ struct Editor: View {
 private struct EditorTaskRow: View {
   let choice: Choice
   @Binding var selection: Choice
+  var onSelect: () -> Void
   @State private var hovered = false
   @Environment(\.isEnabled) private var enabled
 
@@ -153,6 +230,7 @@ private struct EditorTaskRow: View {
     let highlighted = enabled && hovered
     return Button {
       selection = choice
+      onSelect()
     } label: {
       HStack {
         TaskLabel(choice: choice)

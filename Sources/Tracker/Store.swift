@@ -14,10 +14,12 @@ final class Store: ObservableObject {
   @Published var issue: String?
   @Published var editor: Draft? {
     didSet {
+      previewDay = nil
       previewEntry = nil
       if let editor { preview(editor) }
     }
   }
+  @Published private var previewDay: Date?
   @Published private(set) var previewEntry: Entry?
   @Published var showAccount = false
   @Published var loading = false
@@ -30,7 +32,8 @@ final class Store: ObservableObject {
   private var localError: String?
   @Published var updated: Date?
   private var catalogue = TaskCatalogue()
-  private var catalogueRefresh: Task<Void, Never>?
+  @Published private var catalogueRefresh: Task<Void, Never>?
+  var refreshing: Bool { loading || catalogueRefresh != nil }
   private var catalogueError: String?
   private var lastAttempt: Date?
   private var generation = 0
@@ -149,13 +152,26 @@ final class Store: ObservableObject {
     }
   }
 
+  private func visibleRange(on date: Date) -> Range<Date> {
+    calendarVisible ? Clock.week(containing: date) : date..<Clock.shift(date, 1)
+  }
+
+  func refreshPreviewIfNeeded() {
+    let range = visibleRange(on: displayDay)
+    let history = Clock.historyRange(today: Date())
+    guard range != visibleRange(on: day),
+      range.lowerBound < history.lowerBound || range.upperBound > history.upperBound else { return }
+    refresh()
+  }
+
   func refresh(catalogue forceCatalogue: Bool = false) {
     guard !saving else { return }
     generation += 1
     let revision = generation
     let api = service
     let today = Clock.day(Date())
-    let requested = calendarVisible ? Clock.week(containing: day) : day..<Clock.shift(day, 1)
+    // Keep the original day available for Cancel and for validating a moved entry.
+    let requested = Set([visibleRange(on: day), visibleRange(on: displayDay)])
     let retryDue = lastAttempt.map { Date().timeIntervalSince($0) > 300 } ?? true
     let fetchTasks = forceCatalogue || (catalogue.needsRefresh && retryDue)
     loading = true
@@ -177,9 +193,9 @@ final class Store: ObservableObject {
         // Seed older usage once, then keep the last use when it leaves the History tab.
         let start = Clock.shift(today, updated == nil && catalogue.refreshed == nil ? -89 : -30)
         var entries = try await api.entries(from: start, until: range.upperBound)
-        if requested.lowerBound < start || requested.upperBound > range.upperBound {
+        for window in requested where window.lowerBound < start || window.upperBound > range.upperBound {
           let others = try await api.entries(
-            from: Clock.shift(requested.lowerBound, -1), until: requested.upperBound)
+            from: Clock.shift(window.lowerBound, -1), until: window.upperBound)
           let seen = Set(entries.map(\.id))
           entries += others.filter { !seen.contains($0.id) }
         }
@@ -202,23 +218,22 @@ final class Store: ObservableObject {
     choices.first { $0.id == e.key } ?? e.recordedChoice
   }
   func draft(_ choice: Choice? = nil, on date: Date? = nil) -> Draft {
-    let target = date ?? day
-    // A previous day's last stop must never move a calendar draft off its chosen date.
-    let candidates =
-      calendarVisible
-      ? records.filter { $0.end.map { Calendar.current.isDate($0, inSameDayAs: target) } == true }
-      : records
-    return Draft(choice: choice ?? currentChoice, day: target, records: candidates)
+    Draft(choice: choice ?? currentChoice, day: date ?? day, records: records)
   }
 
-  // Keep the last valid geometry while a time field is partially typed.
+  // Keep the last valid time preview only while editing the same day.
   func preview(_ draft: Draft) {
-    guard editor?.id == draft.id, !draft.timer,
-      let entry = try? draft.entry(), entry != previewEntry else { return }
+    guard editor?.id == draft.id, !draft.timer else { return }
+    let date = Clock.day(draft.date)
+    if previewDay != date {
+      previewDay = date
+      previewEntry = nil
+    }
+    guard let entry = try? draft.entry(), entry != previewEntry else { return }
     previewEntry = entry
   }
 
-  var displayDay: Date { previewEntry.map { Clock.day($0.begin) } ?? day }
+  var displayDay: Date { previewDay ?? day }
 
   private func displayedEntries(in range: Range<Date>) -> [Entry] {
     var entries = records.filter {
@@ -319,6 +334,31 @@ final class Store: ObservableObject {
     } catch { issue = error.localizedDescription }
   }
 
+  private func freshEntries(for items: [LocalChange]) async throws -> [Entry] {
+    let api = service
+    let days = Set(items.map { Clock.day(($0.original ?? $0.entry).begin) })
+    var fresh = [Entry]()
+    for day in days {
+      fresh += try await api.entries(from: day, until: Clock.shift(day, 1))
+    }
+    fresh.removeAll(where: \.running)
+    if let current = try await api.current() { fresh.append(current) }
+    return fresh
+  }
+
+  func recheck(_ item: LocalChange) async throws {
+    guard !saving, !loading,
+      let index = changes.items.firstIndex(where: { $0.id == item.id && $0.uncertain })
+    else { return }
+    saving = true
+    defer { saving = false }
+    let fresh = try await freshEntries(for: [item])
+    var next = changes
+    try next.items[index].recheck(fresh)
+    try persist(next)
+    issue = nil
+  }
+
   func sync() async {
     guard !saving, !changes.items.isEmpty else { return }
     saving = true
@@ -336,13 +376,7 @@ final class Store: ObservableObject {
           throw Problem("The account helper needs Read and write access to sync.")
         }
       }
-      let days = Set(changes.items.map { Clock.day(($0.original ?? $0.entry).begin) })
-      var fresh = [Entry]()
-      for day in days {
-        fresh += try await api.entries(from: day, until: Clock.shift(day, 1))
-      }
-      fresh.removeAll(where: \.running)
-      if let current = try await api.current() { fresh.append(current) }
+      let fresh = try await freshEntries(for: changes.items)
       let batch = changes.syncOrder
       for item in batch {
         guard spaces.contains(where: { $0.id == item.entry.workspace_id }) else {
@@ -370,15 +404,22 @@ final class Store: ObservableObject {
         // Journal the attempt first, so an ambiguous response cannot duplicate an entry on retry.
         var next = changes
         guard let index = next.items.firstIndex(where: { $0.id == item.id }) else { continue }
-        next.items[index].uncertain = true
+        next.items[index].beginAttempt()
         try persist(next)
         let result: Entry?
-        if item.deleted {
-          try await api.delete(item.entry.workspace_id, item.id)
-          result = nil
-        } else {
-          result = try await api.save(
-            item.input, id: item.original?.id, running: item.entry.running)
+        do {
+          if item.deleted {
+            try await api.delete(item.entry.workspace_id, item.id)
+            result = nil
+          } else {
+            result = try await api.save(
+              item.input, id: item.original?.id, running: item.entry.running)
+          }
+        } catch let error as RequestRejected {
+          next.items[index].rejected(error)
+          try persist(next)
+          review = true
+          return
         }
         remote.removeAll { $0.id == item.id }
         if let result { remote.append(result) }

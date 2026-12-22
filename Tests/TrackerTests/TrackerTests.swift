@@ -236,7 +236,7 @@ extension TrackerTests {
     var d = Draft(choice: .none(3), day: now, records: [last, future, foreign], now: now)
     XCTAssertEqual(try d.input().start, last.stop)
     XCTAssertEqual(try d.input().stop, Clock.stamp(now))
-    XCTAssertTrue(try d.input().billable)
+    XCTAssertFalse(try d.input().billable)
     XCTAssertEqual(d.duration, "1:00:26")
     d.setDuration("45")
     XCTAssertEqual(try d.input().start, last.stop)
@@ -267,7 +267,202 @@ extension TrackerTests {
     XCTAssertEqual(edited.description, entry.description)
     let again = Draft(
       choice: entry.recordedChoice, day: day, entry: entry, repeatEntry: true, timer: true)
-    XCTAssertTrue(try again.input().billable)
+    XCTAssertFalse(try again.input().billable)
+  }
+
+  func testNewDescriptionsMatchCalendarTitlesAndPreserveEdits() throws {
+    let task = Choice(workspace_id: 3, project_id: 77, task_id: 21, project: "Product",
+      task: "Review", billable: true)
+    var projectOnly = task
+    projectOnly.task = nil
+    projectOnly.task_id = nil
+    let day = try Command.date("2026-03-10")
+    var draft = Draft(choice: projectOnly, day: day)
+    draft.start = "09:00:00"
+    draft.setDuration("8:00")
+    var local = try draft.entry()
+    XCTAssertEqual(local.description, "Product")
+    local.id = -1
+    var edited = Draft(choice: projectOnly, day: day, entry: local)
+    edited.choice = task
+    XCTAssertEqual(try edited.input().description, "Review")
+    XCTAssertEqual(try Draft(choice: task, day: day, timer: true).input().description, "Review")
+    local.description = ""
+    XCTAssertEqual(try Draft(choice: task, day: day, entry: local).input().description, "Review")
+    local.id = 42
+    XCTAssertEqual(try Draft(choice: task, day: day, entry: local).input().description, "")
+    local.description = "My own sentence"
+    XCTAssertEqual(try Draft(choice: task, day: day, entry: local).input().description, local.description)
+  }
+
+  func testRejectedBlankDraftOffersTitleWithoutChangingSavedEntry() throws {
+    let project = Choice(workspace_id: 3, project_id: 77, project: "Learning & Development",
+      billable: false)
+    var training = project
+    training.task_id = 21
+    training.task = "Trainings"
+    var local = try input.validated(running: false)
+    local.id = -1
+    local.description = ""
+    local.project_name = project.project
+    local.task_id = nil
+    var draft = Draft(choice: project, day: local.begin, entry: local)
+    draft.choice = training
+    XCTAssertFalse(draft.billable)
+    XCTAssertEqual(try draft.input().description, "Trainings")
+
+    local.task_id = training.task_id
+    local.task_name = training.task
+    local.billable = false
+    let rejected = LocalChange(entry: local,
+      rejection: "Toggl returned HTTP 400. Check the entry, required fields and task permissions.")
+    XCTAssertTrue(try XCTUnwrap(rejected.rejectionMessage).contains("description is empty"))
+    var edit = Draft(choice: training, day: local.begin, entry: rejected.entry)
+    XCTAssertTrue(edit.includeTitle)
+    XCTAssertEqual(edit.original?.description, "")
+    let body = try edit.input().payload(running: false, create: true)
+    let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+    XCTAssertEqual(json["description"] as? String, "Trainings")
+    XCTAssertEqual(json["task_id"] as? Int, training.task_id)
+    XCTAssertEqual(json["billable"] as? Bool, false)
+    edit.includeTitle = false
+    XCTAssertTrue(edit.emptyCustomDescription)
+    edit.notes = "Completed a course"
+    XCTAssertFalse(edit.emptyCustomDescription)
+    XCTAssertEqual(try edit.input().description, edit.notes)
+  }
+
+  func testDescriptionModesKeepTheTaskAndRoundTrip() throws {
+    let task = Demo.choices[1]
+    var draft = Draft(choice: task, day: Date(), timer: true)
+    draft.notes = "Reviewed keyboard navigation"
+    let entry = try draft.entry()
+    XCTAssertEqual(entry.description, "Map editor – Reviewed keyboard navigation")
+    let reopened = Draft(choice: task, day: Date(), entry: entry)
+    XCTAssertTrue(reopened.includeTitle)
+    XCTAssertEqual(reopened.notes, draft.notes)
+    draft.choice = Demo.choices[2]
+    XCTAssertEqual(try draft.input().description, "Design review – Reviewed keyboard navigation")
+    draft.includeTitle = false
+    let custom = try draft.entry()
+    XCTAssertEqual(custom.description, "Reviewed keyboard navigation")
+    XCTAssertEqual(custom.project_id, draft.choice.project_id)
+    XCTAssertEqual(custom.task_id, draft.choice.task_id)
+    XCTAssertFalse(Draft(choice: draft.choice, day: Date(), entry: custom).includeTitle)
+    draft.choice = task
+    XCTAssertEqual(try draft.input().description, custom.description)
+    draft.includeTitle = true
+    XCTAssertEqual(try draft.input().description, entry.description)
+    draft.choice = .none(1)
+    XCTAssertEqual(try draft.input().description, draft.notes)
+  }
+
+  func testBillingUsesCatalogueDefaultAndPreservesSavedOverride() throws {
+    let internalTask = Demo.choices[4]
+    let clientTask = Demo.choices[1]
+    var draft = Draft(choice: internalTask, day: Date(), timer: true)
+    XCTAssertFalse(try draft.input().billable)
+    draft.billable = true
+    let saved = try draft.entry()
+    XCTAssertTrue(LocalChange(entry: saved).input.billable)
+    var edited = Draft(choice: internalTask, day: Date(), entry: saved)
+    XCTAssertTrue(try edited.input().billable)
+    XCTAssertFalse(edited.choice.billable)
+    edited.billable = false
+    XCTAssertFalse(try edited.input().billable)
+    edited.choice = clientTask
+    XCTAssertTrue(try edited.input().billable)
+    var repeated = Draft(choice: internalTask, day: Date(), entry: saved, repeatEntry: true, timer: true)
+    XCTAssertFalse(try repeated.input().billable)
+    repeated.choice = clientTask
+    XCTAssertTrue(try repeated.input().billable)
+    repeated.choice = internalTask
+    XCTAssertFalse(try repeated.input().billable)
+  }
+
+  func testValidationMessagesSurviveTheHelperAndAreNotReplacedByGuesses() throws {
+    var entry = try input.validated(running: false)
+    entry.description = "  "
+    var change = LocalChange(entry: entry)
+    XCTAssertTrue(change.missingDescription)
+    for body in [
+      #"{"message":"A tag is required"}"#, #"{"error":"A tag is required"}"#,
+      #""A tag is required""#, "A tag is required\n",
+    ] {
+      let error = RequestRejected.response(status: 400, body: Data(body.utf8))
+      let helper = try XCTUnwrap(RequestRejected.helperError(error.localizedDescription) as? RequestRejected)
+      change.rejected(helper)
+      XCTAssertEqual(change.rejectionMessage, "Toggl (HTTP 400) — A tag is required")
+    }
+    for body in [
+      "<html>Gateway error</html>", "Authorization: Basic private", "Private\nresponse",
+      #"{"message":"Invalid API token"}"#, String(repeating: "a", count: 301),
+    ] {
+      let error = RequestRejected.response(status: 422, body: Data(body.utf8))
+      change.rejected(try XCTUnwrap(error as? RequestRejected))
+      let message = try XCTUnwrap(change.rejectionMessage)
+      XCTAssertFalse(message.contains(body))
+      XCTAssertTrue(message.contains("description is empty"))
+    }
+    change.deleted = true
+    XCTAssertFalse(change.missingDescription)
+    XCTAssertEqual(change.rejectionMessage, change.rejection)
+    XCTAssertFalse(RequestRejected.response(status: 500, body: Data("A tag is required".utf8)) is RequestRejected)
+  }
+
+  func testRejectedWritesStayEditableAfterRestart() throws {
+    let message = "Toggl returned HTTP 400. Check the entry, required fields and task permissions."
+    let rejection = try XCTUnwrap(RequestRejected.helperError(message) as? RequestRejected)
+    for status in [400, 401, 402, 403, 404, 409, 422, 429] {
+      let error = RequestRejected.response(status: status, wait: "25")
+      XCTAssertTrue(error is RequestRejected)
+      XCTAssertTrue(RequestRejected.helperError(error.localizedDescription) is RequestRejected)
+    }
+    for status in [408, 500, 503] {
+      let error = RequestRejected.response(status: status)
+      XCTAssertFalse(error is RequestRejected)
+      XCTAssertFalse(RequestRejected.helperError(error.localizedDescription) is RequestRejected)
+    }
+    XCTAssertFalse(RequestRejected.helperError("The request timed out.") is RequestRejected)
+    var entry = try input.validated(running: false)
+    entry.id = -1
+    entry.task_id = nil
+    var change = LocalChange(entry: entry)
+    change.beginAttempt()
+    change.rejected(rejection)
+    let data = try JSONEncoder().encode(ChangeSet(items: [change]))
+    var restored = try JSONDecoder().decode(ChangeSet.self, from: data)
+    XCTAssertFalse(restored.items[0].uncertain)
+    XCTAssertTrue(try XCTUnwrap(restored.items[0].rejectionMessage).contains("project only"))
+    try restored.items[0].check([])
+    var fixed = entry
+    fixed.task_id = 21
+    try restored.stage(fixed, replacing: entry)
+    XCTAssertNil(restored.items[0].rejection)
+    XCTAssertEqual(restored.items[0].entry, fixed)
+  }
+
+  func testRecheckProtectsAmbiguousWrites() throws {
+    var remote = try input.validated(running: false)
+    remote.id = 42
+    var local = remote
+    local.id = -1
+    var add = LocalChange(entry: local)
+    add.beginAttempt()
+    XCTAssertThrowsError(try add.check([]))
+    XCTAssertThrowsError(try add.recheck([remote]))
+    var different = remote
+    different.task_id = 88
+    XCTAssertThrowsError(try add.recheck([different]))
+    XCTAssertTrue(add.uncertain)
+    try add.recheck([])
+    XCTAssertFalse(add.uncertain)
+    XCTAssertThrowsError(try add.check([remote]))
+    var edit = LocalChange(original: remote, entry: different, uncertain: true)
+    XCTAssertThrowsError(try edit.recheck([different]))
+    XCTAssertTrue(edit.uncertain)
+    try edit.recheck([remote])
+    XCTAssertFalse(edit.uncertain)
   }
 
   func testReviewShowsOriginalForDeletionAndStartsTimerLast() throws {
@@ -370,6 +565,31 @@ extension TrackerTests {
     XCTAssertEqual(blocks.map(\.lanes), [2, 2, 2, 1, 2, 2])
     XCTAssertEqual(blocks.map(\.lane), [0, 1, 0, 0, 0, 1])
     XCTAssertGreaterThanOrEqual(blocks.last!.height, 20)
+  }
+
+  @MainActor func testTrackingDraftUsesOnlyStopsOnSelectedDay() throws {
+    let store = Store()
+    store.workspace = 3
+    let today = Clock.day(Date())
+    let yesterday = Clock.shift(today, -1)
+    var earlier = try input.validated(running: false)
+    earlier.stop = Clock.stamp(try Clock.set("14:12:34", on: yesterday))
+    store.records = [earlier]
+    store.day = today
+    let empty = store.draft()
+    XCTAssertEqual(empty.date, today)
+    XCTAssertTrue(empty.start.isEmpty)
+    store.editor = empty
+    XCTAssertEqual(store.displayDay, today)
+
+    var midnight = earlier
+    midnight.stop = Clock.stamp(today)
+    store.records.append(midnight)
+    store.day = yesterday
+    let draft = store.draft()
+    XCTAssertEqual(Clock.day(draft.date), yesterday)
+    XCTAssertEqual(draft.start, "14:12:34")
+    XCTAssertEqual(Clock.day(draft.endDate), yesterday)
   }
 
   @MainActor func testCalendarDraftStaysOnRequestedDayAndUsesThatDaysLastStop() throws {

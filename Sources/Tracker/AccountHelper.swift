@@ -53,7 +53,8 @@ enum AccountHelper {
       let result = output.fileHandleForReading.readDataToEndOfFile()
       process.waitUntilExit()
       guard process.terminationStatus == 0 else {
-        throw Problem(String(decoding: result, as: UTF8.self).trimmingCharacters(in: .newlines))
+        throw RequestRejected.helperError(
+          String(decoding: result, as: UTF8.self).trimmingCharacters(in: .newlines))
       }
       return try JSONDecoder().decode(T.self, from: result)
     }.value

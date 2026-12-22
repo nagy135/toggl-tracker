@@ -11,6 +11,59 @@ final class TrackingPreviewTests: XCTestCase {
   }
 
   @MainActor
+  func testEmptyDraftFollowsStartDateAndRestoresOriginalDayOnCancel() throws {
+    let store = Store()
+    store.workspace = 1
+    let day = try Command.date("2026-12-24")
+    let destination = Clock.shift(day, -2)
+    let existing = try entry(1, on: destination, from: 540, to: 1020)
+    store.day = day
+    store.records = [existing]
+    var draft = Draft(choice: Demo.choices[1], day: day, now: destination)
+    store.editor = draft
+    draft.date = try Clock.set("12:30:00", on: destination)
+    draft.endDate = draft.date
+    store.preview(draft)
+
+    XCTAssertNil(store.previewEntry)
+    XCTAssertEqual(store.displayDay, destination)
+    XCTAssertEqual(store.shown, [existing])
+    XCTAssertEqual(store.day, day)
+    store.editor = nil
+    XCTAssertEqual(store.displayDay, day)
+    XCTAssertTrue(store.shown.isEmpty)
+    XCTAssertTrue(store.changes.items.isEmpty)
+  }
+
+  @MainActor
+  func testIncompleteTimeDoesNotCarryPreviewOrOverlapsToAnotherDay() throws {
+    let store = Store()
+    store.workspace = 1
+    let day = store.day
+    store.records = [try entry(1, on: day, from: 600, to: 660)]
+    var draft = try XCTUnwrap(CalendarSelection(from: 600, to: 660, scale: 60))
+      .draft(on: day, choice: Demo.choices[1])
+    store.editor = draft
+    draft.stop = "11:0"
+    draft.updateDuration()
+    store.preview(draft)
+    XCTAssertNotNil(store.previewEntry)
+    draft.date = Clock.shift(day, 1)
+    draft.endDate = draft.date
+    store.preview(draft)
+    XCTAssertEqual(store.displayDay, draft.date)
+    XCTAssertNil(store.previewEntry)
+    XCTAssertTrue(store.shown.isEmpty)
+    XCTAssertTrue(store.previewOverlaps(now: day).isEmpty)
+
+    draft.stop = "11:00:00"
+    draft.updateDuration()
+    store.preview(draft)
+    XCTAssertEqual(store.shown.map(\.id), [0])
+    XCTAssertEqual(store.previewEntry?.begin, try Clock.set("10:00:00", on: draft.date))
+  }
+
+  @MainActor
   func testPreviewShowsOnlyActualIntersectionsAndRestoresDayOnCancel() throws {
     let store = Store()
     store.workspace = 1

@@ -2,7 +2,27 @@ import Foundation
 
 struct Draft: Identifiable, Equatable {
   let id = UUID()
-  var choice: Choice
+  var choice: Choice {
+    didSet {
+      guard choice.id != oldValue.id else { return }
+      billable = choice.id == original?.key ? original?.billable ?? choice.billable : choice.billable
+    }
+  }
+  var billable: Bool
+  var includeTitle = true
+  var notes = ""
+  private static let separator = " – "
+
+  var emptyCustomDescription: Bool {
+    !includeTitle && choice.project_id != nil && notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
+
+  var description: String {
+    guard includeTitle, choice.project_id != nil else { return notes }
+    return notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      ? choice.title : choice.title + Self.separator + notes
+  }
+
   var original: Entry?
   var timer: Bool
   var date: Date
@@ -22,10 +42,26 @@ struct Draft: Identifiable, Equatable {
     self.timer = timer
     original = repeatEntry ? nil : entry
     repeated = repeatEntry ? entry : nil
-    let today = Calendar.current.isDate(day, inSameDayAs: now)
-    let upper = today ? now : Clock.shift(Clock.day(day), 1)
+    billable = original?.billable ?? choice.billable
+    if let entry {
+      let text = entry.description ?? ""
+      let prefix = choice.title + Self.separator
+      // Older local entries displayed the title but stored an empty description.
+      // Offer that title on edit, without rewriting the journal or synced entries.
+      if (entry.id < 0 || repeatEntry) && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        includeTitle = true
+      } else if choice.project_id != nil && text.hasPrefix(prefix) && text.count > prefix.count {
+        notes = String(text.dropFirst(prefix.count))
+      } else if choice.project_id == nil || text != choice.title {
+        includeTitle = false
+        notes = text
+      }
+    }
+    let midnight = Clock.day(day)
+    let selectedDay = midnight..<Clock.shift(midnight, 1)
+    let today = selectedDay.contains(now)
     let latest = records.filter { $0.workspace_id == choice.workspace_id }
-      .compactMap(\.end).filter { $0 <= upper && (today || $0 >= Clock.day(day)) }.max()
+      .compactMap(\.end).filter { selectedDay.contains($0) && (!today || $0 <= now) }.max()
     let a = original?.begin ?? latest
     let b = original?.end ?? (today ? now : nil)
     date = a ?? day
@@ -85,10 +121,10 @@ struct Draft: Identifiable, Equatable {
     }
     let source = original ?? repeated
     let result = LogInput(
-      workspace_id: choice.workspace_id, description: source?.description ?? "",
+      workspace_id: choice.workspace_id, description: description,
       start: Clock.stamp(a),
       stop: b.map(Clock.stamp), project_id: choice.project_id, task_id: choice.task_id,
-      billable: original?.billable ?? true, tags: source?.tags ?? [])
+      billable: billable, tags: source?.tags ?? [])
     _ = try result.validated(running: running)
     return result
   }

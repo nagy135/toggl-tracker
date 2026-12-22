@@ -74,6 +74,76 @@ enum Change {
   }
 }
 
+// A rejected request can be corrected and retried. A lost response cannot.
+struct RequestRejected: LocalizedError {
+  let message: String
+  var errorDescription: String? { message }
+
+  // Only surface short validation messages, never a response dump or an HTML error page.
+  private static func validationDetail(_ data: Data) -> String? {
+    guard !data.isEmpty, data.count <= 4096 else { return nil }
+    let text: String?
+    if let json = try? JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed) {
+      let fields = json as? [String: Any]
+      text = json as? String ?? fields?["message"] as? String ?? fields?["error"] as? String
+        ?? fields?["detail"] as? String
+    } else {
+      text = String(data: data, encoding: .utf8)
+    }
+    guard let line = text?.trimmingCharacters(in: .whitespacesAndNewlines),
+      (1...300).contains(line.count), !line.contains(where: { $0.isNewline }),
+      !line.hasPrefix("<"), !line.hasPrefix("{"), !line.hasPrefix("["),
+      !["authorization", "token", "password", "bearer ", "basic "].contains(where: {
+        line.localizedCaseInsensitiveContains($0)
+      })
+    else { return nil }
+    return line
+  }
+
+  static func response(status: Int, wait: String? = nil, body: Data = Data()) -> Error {
+    if (status == 400 || status == 422), let detail = validationDetail(body) {
+      return RequestRejected(message: "Toggl (HTTP \(status)) — \(detail)")
+    }
+    let message: String
+    switch status {
+    case 401, 403: message = "Access denied. Check the token and workspace permissions."
+    case 402, 429:
+      message = "Toggl limit reached. "
+        + (wait.map { "Try again in \($0) seconds." } ?? "Check your plan or retry later.")
+    case 409: message = "This entry changed. Refresh and try again."
+    default:
+      message = "Toggl returned HTTP \(status). Check the entry, required fields and task permissions."
+    }
+    guard [400, 401, 402, 403, 404, 409, 422, 429].contains(status) else {
+      return Problem(message)
+    }
+    return RequestRejected(message: message)
+  }
+
+  static func genericValidationStatus(_ message: String) -> Int? {
+    [400, 422].first { response(status: $0).localizedDescription == message }
+  }
+
+  // Previously approved helpers report errors as a single line on stderr.
+  static func helperError(_ message: String) -> Error {
+    if (message.hasPrefix("Toggl (HTTP 400) — ") || message.hasPrefix("Toggl (HTTP 422) — ")),
+      !message.contains(where: { $0.isNewline })
+    {
+      return RequestRejected(message: message)
+    }
+    for status in [400, 401, 402, 404, 409, 422] {
+      let error = response(status: status)
+      if error.localizedDescription == message { return error }
+    }
+    if message.hasPrefix("Toggl limit reached. Try again in "), message.hasSuffix(" seconds."),
+      !message.contains("\n")
+    {
+      return RequestRejected(message: message)
+    }
+    return Problem(message)
+  }
+}
+
 struct Service {
   let demo: Bool
   private let token: String?
@@ -108,22 +178,10 @@ struct Service {
     guard let http = result as? HTTPURLResponse else {
       throw Problem("No HTTP response from Toggl.")
     }
-    switch http.statusCode {
-    case 200...299: return bytes
-    case 401, 403: throw Problem("Access denied. Check the token and workspace permissions.")
-    case 402, 429:
-      let wait =
-        http.value(forHTTPHeaderField: "X-Toggl-Quota-Resets-In")
-        ?? http.value(forHTTPHeaderField: "Retry-After")
-      throw Problem(
-        "Toggl limit reached. "
-          + (wait.map { "Try again in \($0) seconds." } ?? "Check your plan or retry later."))
-    case 409: throw Problem("This entry changed. Refresh and try again.")
-    default:
-      throw Problem(
-        "Toggl returned HTTP \(http.statusCode). Check the entry, required fields and task permissions."
-      )
-    }
+    if (200...299).contains(http.statusCode) { return bytes }
+    let wait = http.value(forHTTPHeaderField: "X-Toggl-Quota-Resets-In")
+      ?? http.value(forHTTPHeaderField: "Retry-After")
+    throw RequestRejected.response(status: http.statusCode, wait: wait, body: bytes)
   }
 
   private func list<T: Decodable>(_ path: String, _ query: [String: String] = [:]) async throws

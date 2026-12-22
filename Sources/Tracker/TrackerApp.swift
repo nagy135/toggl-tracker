@@ -60,6 +60,7 @@ struct TrackerApp: App {
         Button("New Entry…") { store.editor = store.draft() }
           .keyboardShortcut("n").disabled(store.choices.isEmpty || store.editor != nil)
         Button("Refresh Tasks and Entries") { store.refresh(catalogue: true) }.keyboardShortcut("r")
+          .disabled(store.refreshing || store.saving)
         Button("Today") { store.navigate(Date()) }.keyboardShortcut("t").disabled(store.editor != nil)
       }
     }
@@ -244,7 +245,7 @@ struct DayView: View {
     GeometryReader { geo in
       let placement = EditorPlacement(
         windowWidth: geo.size.width,
-        calendarDay: store.calendarVisible ? (store.previewEntry?.begin ?? store.editor?.date) : nil)
+        calendarDay: store.calendarVisible && store.editor != nil ? store.displayDay : nil)
       HStack(spacing: 0) {
         if !store.calendarVisible {
           Sidebar()
@@ -281,8 +282,21 @@ struct DayView: View {
     .toolbar {
       if #available(macOS 26, *) {
         viewSwitcher.sharedBackgroundVisibility(.hidden)
+        ToolbarSpacer(.flexible, placement: .primaryAction)
       } else {
         viewSwitcher
+        ToolbarItem(placement: .primaryAction) { Spacer() }
+      }
+      ToolbarItem(placement: .primaryAction) {
+        Button {
+          store.refresh(catalogue: true)
+        } label: {
+          RefreshIcon(spinning: store.refreshing)
+        }
+        .buttonStyle(.plain).interactiveHover(.icon)
+        .disabled(store.refreshing || store.saving)
+        .accessibilityLabel(store.refreshing ? "Refreshing tasks and entries" : "Refresh tasks and entries")
+        .help("Reload tasks and entries (⌘R)")
       }
     }
     .onChange(of: phase) { _, state in
@@ -302,7 +316,17 @@ struct DayView: View {
           Image(systemName: "exclamationmark.triangle")
           Text(issue).textSelection(.enabled)
           Spacer()
-          Button("Retry") { store.refresh(catalogue: true) }.interactiveHover()
+          Button("Refresh") { store.refresh(catalogue: true) }.interactiveHover()
+        }.padding(12).background(.orange.opacity(0.12))
+      } else if store.editor == nil, !store.review,
+        let failed = store.changes.items.first(where: { $0.rejection != nil }),
+        let message = failed.rejectionMessage
+      {
+        HStack {
+          Image(systemName: "exclamationmark.triangle")
+          Text("\(failed.reviewedEntry.recordedChoice.title) · \(message)").textSelection(.enabled)
+          Spacer()
+          Button("Review…") { store.review = true }.interactiveHover()
         }.padding(12).background(.orange.opacity(0.12))
       }
       if store.calendarVisible || store.editor == nil { header.disabled(store.saving) }
@@ -473,38 +497,31 @@ struct DayView: View {
           .help("Review changes before syncing")
       }
       DateButton("Go to date", selection: Binding(get: { store.displayDay }, set: store.navigate))
-      ControlGroup {
-        Button {
-          store.navigate(Clock.shift(store.day, store.calendarVisible ? -7 : -1))
-        } label: {
-          Image(systemName: "chevron.left")
-        }.help(store.calendarVisible ? "Previous week" : "Previous day")
-        Button("Today") { store.navigate(Date()) }
-        Button {
-          store.navigate(Clock.shift(store.day, store.calendarVisible ? 7 : 1))
-        } label: {
-          Image(systemName: "chevron.right")
-        }.help(store.calendarVisible ? "Next week" : "Next day")
-      }.fixedSize().interactiveHover()
-      Button {
-        store.refresh(catalogue: true)
-      } label: {
-        Image(systemName: "arrow.clockwise")
-      }.interactiveHover().help("Reload tasks and entries (⌘R)")
-        .disabled(store.loading)
-        .opacity(store.loading ? 0 : 1)
-        .overlay {
-          if store.loading { ProgressView().controlSize(.small) }
-        }
-      if store.calendarVisible {
-        Button {
-          store.editor = store.draft()
-        } label: {
-          Label("Add entry", systemImage: "plus")
-        }.buttonStyle(.borderedProminent).tint(.indigo).interactiveHover().disabled(store.choices.isEmpty)
-      }
+      HStack(spacing: 0) {
+        dateStepButton(-1)
+        Button { store.navigate(Date()) } label: {
+          Text("Today").fontWeight(.medium)
+            .padding(.horizontal, 6).frame(height: 30).contentShape(Rectangle())
+        }.interactiveHover(.row)
+        dateStepButton(1)
+      }.buttonStyle(.plain).fixedSize()
+        .background(.quaternary.opacity(0.65), in: ControlShape.row)
     }.padding(.horizontal, 26).padding(.vertical, 22)
   }
+
+  private func dateStepButton(_ direction: Int) -> some View {
+    let title = store.calendarVisible
+      ? (direction < 0 ? "Previous week" : "Next week")
+      : (direction < 0 ? "Previous day" : "Next day")
+    return Button {
+      store.navigate(Clock.shift(store.day, direction * (store.calendarVisible ? 7 : 1)))
+    } label: {
+      Image(systemName: direction < 0 ? "chevron.left" : "chevron.right")
+        .font(.callout.weight(.semibold)).foregroundStyle(.secondary)
+        .frame(width: 30, height: 30).contentShape(Rectangle())
+    }.accessibilityLabel(title).help(title).interactiveHover(.row)
+  }
+
   func controls(now: Date) -> some View {
     HStack(spacing: 12) {
       if let e = store.active {
@@ -539,6 +556,32 @@ struct DayView: View {
       .quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12)
     )
     .disabled(store.saving || store.choices.isEmpty)
+  }
+}
+
+private struct RefreshIcon: View {
+  let spinning: Bool
+
+  var body: some View {
+    TimelineView(.animation(paused: !spinning)) { context in
+      let turns = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1)
+      // Keep the arc centered on the rotation axis even with the protruding arrowhead.
+      Path { path in
+        path.addArc(
+          center: CGPoint(x: 12, y: 12), radius: 8,
+          startAngle: .zero, endAngle: .degrees(270), clockwise: false)
+        path.addLine(to: CGPoint(x: 15, y: 4))
+        path.move(to: CGPoint(x: 11.5, y: 0.5))
+        path.addLine(to: CGPoint(x: 15, y: 4))
+        path.addLine(to: CGPoint(x: 11.5, y: 7.5))
+      }
+      .stroke(style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+      .frame(width: 24, height: 24)
+      .rotationEffect(.degrees(spinning ? turns * 360 : 0))
+    }
+    .frame(width: 36, height: 36)
+    .background(.quaternary, in: Circle())
+    .contentShape(Circle())
   }
 }
 
